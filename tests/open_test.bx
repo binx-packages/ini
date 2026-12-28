@@ -237,6 +237,23 @@ fn test_limits() {
   assert_fails(ini.parse_with(text, ini.Options(shared_section: "all", max_inside: 1_000_000)), "the keys that sections have from others are more")
 }
 
+// In PHP a later `a = 2` replaces all of `a[] = 1`: that key was still listed,
+// and then not found by its name.
+fn test_replaced_keys_are_not_listed() -> ! {
+  for d in [ini.Php, ini.PhpRaw, ini.PhpTyped] {
+    for t in ["a[] = 1\na = 2", "a[x] = 1\na[y] = 2\na = 3", "[s]\na[] = 1\na = 2"] {
+      let doc = ini.open_with(t, ini.options(d))
+      let s = t.starts_with("[s]") ? doc.section("s") : doc.section("")
+      assert_eq(s.keys(), ["a"])
+    }
+    let kept = ini.open_with("a = 1\na[] = 2\nb[x] = 3\nb[y] = 4", ini.options(d))
+    for key in kept.keys() {
+      assert(kept.has(key), key)
+    }
+    assert(kept.has("b[y]"))
+  }
+}
+
 fn test_the_helper_of_these_tests() {
   let fine: Int! = 5
   let missing: Int! = NotFound("no key")

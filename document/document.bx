@@ -257,12 +257,16 @@ type Section {
     if self.number < 0 {
       return out
     }
+    let php = options.is_php(self.file.options)
     for i in self.file.keys[self.number] {
       let name = self.file.found.names[i]
       let id = file.key_id(name, self.file.options)
       if not seen.has(id) and (self.from < 0 or (i > self.from and i < self.to)) {
         seen[id] = true
-        out.push(name)
+        // In PHP a later `a = 2` replaces all of `a[] = 1`, which isn't there then.
+        if not php or self.has(name) {
+          out.push(name)
+        }
       }
     }
     out
