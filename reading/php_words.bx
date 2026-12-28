@@ -1,0 +1,90 @@
+/*
+  php_words: which signs end a word for PHP, and what its words and numbers mean.
+*/
+
+import reading.marks.{APOSTROPHE, CLOSE, KIND_NULL, KIND_TEXT, NEW_LINE, OPEN, QUOTE, RETURN}
+
+// Two more kinds, only while reading.
+let KIND_YES = 10
+let KIND_NO = 11
+
+let DOLLAR = 36
+let SEMICOLON = 59
+let EQUALS = 61
+let CLOSE_BRACE = 125
+
+fn is_end(c: Int) -> Bool {
+  c == NEW_LINE or c == RETURN
+}
+
+fn is_blank(c: Int) -> Bool {
+  c == 32 or c == 9
+}
+
+// | & ^ ~ ! ( )
+fn is_operator(c: Int) -> Bool {
+  c == 124 or c == 38 or c == 94 or c == 126 or c == 33 or c == 40 or c == 41
+}
+
+// What a key can have, spaces included.
+fn is_name(c: Int) -> Bool {
+  not (is_end(c) or c == 0 or c == 9 or c == SEMICOLON or c == EQUALS or c == DOLLAR or c == QUOTE or c == 123 or c == CLOSE_BRACE or c == OPEN or c == CLOSE or is_operator(c))
+}
+
+fn ends_word(c: Int) -> Bool {
+  is_end(c) or is_blank(c) or c == SEMICOLON or c == EQUALS or c == QUOTE or c == APOSTROPHE or is_operator(c)
+}
+
+fn kind_of(word: String) -> Int {
+  if word.len() > 5 or word.len() < 2 {
+    return KIND_TEXT
+  }
+  match word.lower() {
+    "true", "on", "yes" -> KIND_YES
+    "false", "off", "no", "none" -> KIND_NO
+    "null" -> KIND_NULL
+    _ -> KIND_TEXT
+  }
+}
+
+// The whole number that a text starts with, as C's atoi: 32 bits, 0 without one.
+fn number(text: String) -> Int {
+  let bare = text.trim()
+  let negative = bare.starts_with("-")
+  var n = 0
+  for i in negative or bare.starts_with("+") ? 1 : 0..bare.len() {
+    let digit = bare.byte(i) - 48
+    if digit < 0 or digit > 9 {
+      break
+    }
+    n = (n * 10 + digit) & 0xFFFF_FFFF
+  }
+  n = negative ? -n : n
+  ((n + 0x8000_0000) & 0xFFFF_FFFF) - 0x8000_0000
+}
+
+// Digits with a `-`, or digits with a point: `-1.5` is a text for PHP.
+fn is_number(text: String) -> Bool {
+  let negative = text.starts_with("-")
+  var digits = 0
+  var points = 0
+  for i in negative ? 1 : 0..text.len() {
+    let c = text.byte(i)
+    if c == 46 {
+      points++
+    } else if c >= 48 and c <= 57 {
+      digits++
+    } else {
+      return false
+    }
+  }
+  digits > 0 and (points == 0 ? fits(text) : points == 1 and not negative)
+}
+
+// Whether an Int can hold it.
+fn fits(digits: String) -> Bool {
+  match digits.to_int() {
+    some(_) -> true
+    none -> false
+  }
+}

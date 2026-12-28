@@ -1,0 +1,141 @@
+/*
+  properties: the reader for Java's .properties, as java.util.Properties.load
+  reads them. There are no sections, a space can stand between a key and its
+  value, and a `\` works in both.
+*/
+
+import reading.marks.{
+  BACKSLASH, BAD_UNICODE, ENTRY, HOW_BARE, HOW_ESCAPES, HOW_JOINED, HOW_NAME, NEW_LINE, RETURN, WRONG, start_of
+}
+
+@inline
+private fn is_end(c: Int) -> Bool {
+  c == NEW_LINE or c == RETURN
+}
+
+@inline
+private fn is_blank(c: Int) -> Bool {
+  c == 32 or c == 9 or c == 12
+}
+
+@inline
+private fn is_hex(c: Int) -> Bool {
+  (c >= 48 and c <= 57) or ((c | 32) >= 97 and (c | 32) <= 102)
+}
+
+// After the end of the line that is at `i`: "\r\n" is one.
+@inline
+private fn past_end(text: String, i: Int) -> Int {
+  i + (text.byte(i) == RETURN and i + 1 < text.len() and text.byte(i + 1) == NEW_LINE ? 2 : 1)
+}
+
+// After the spaces at `i`, and after a `\` with the end of its line and the spaces
+// of the next one.
+@inline
+private fn past_blanks(text: String, from: Int) -> Int {
+  var i = from
+  while i < text.len() {
+    if is_blank(text.byte(i)) {
+      i++
+    } else if text.byte(i) == BACKSLASH and i + 1 < text.len() and is_end(text.byte(i + 1)) {
+      i = past_end(text, i + 1)
+    } else {
+      break
+    }
+  }
+  i
+}
+
+fn scan(text: String) -> List[Int] {
+  var out: List[Int] = []
+  let size = text.len()
+  var i = start_of(text)
+  while i < size {
+    let line = i
+    while i < size and is_blank(text.byte(i)) {
+      i++
+    }
+    if i == size {
+      break
+    }
+    let first = text.byte(i)
+    // A `\` alone on its line is nothing either.
+    let empty = first == BACKSLASH and i + 1 < size and is_end(text.byte(i + 1))
+    if is_end(first) or empty {
+      i += empty ? 2 : 1
+      continue
+    }
+    if first == 35 or first == 33 {
+      while i < size and not is_end(text.byte(i)) {
+        i++
+      }
+      continue
+    }
+
+    // The key, then the value: a `\` takes the sign after it, so that it's none of
+    // those that end them.
+    let name = i
+    var name_to = -1
+    var from = -1
+    var how = 0
+    var wrong = -1
+    var to = size
+    while i < size and not is_end(text.byte(i)) {
+      let c = text.byte(i)
+      if c == BACKSLASH and i + 1 == size {
+        // The last sign of the file says nothing.
+        to = i
+        i++
+      } else if c == BACKSLASH {
+        how |= from < 0 ? HOW_NAME : HOW_ESCAPES
+        if i + 1 < size and is_end(text.byte(i + 1)) {
+          how |= from < 0 ? 0 : HOW_JOINED
+          i = past_blanks(text, i)
+          continue
+        }
+        if i + 1 < size and text.byte(i + 1) == 117 {
+          for k in i + 2..i + 6 {
+            if k >= size or not is_hex(text.byte(k)) {
+              wrong = i
+            }
+          }
+          if wrong >= 0 {
+            break
+          }
+        }
+        i += 2
+      } else if from < 0 and (c == 61 or c == 58 or is_blank(c)) {
+        name_to = i
+        i = past_blanks(text, i)
+        if i < size and (text.byte(i) == 61 or text.byte(i) == 58) {
+          i = past_blanks(text, i + 1)
+        } else {
+          how |= i == size or is_end(text.byte(i)) ? HOW_BARE : 0
+        }
+        from = i
+      } else {
+        i++
+      }
+    }
+    to = i < to ? i : to
+    if wrong >= 0 {
+      out.push(WRONG)
+      out.push(wrong)
+      out.push(BAD_UNICODE)
+      for _ in 0..5 {
+        out.push(0)
+      }
+      return out
+    }
+    i = i < size ? past_end(text, i) : i
+    out.push(ENTRY)
+    out.push(line)
+    out.push(i)
+    out.push(name)
+    out.push(name_to < 0 ? to : name_to)
+    out.push(from < 0 ? to : from)
+    out.push(to)
+    out.push(from < 0 ? how | HOW_BARE : how)
+  }
+  out
+}

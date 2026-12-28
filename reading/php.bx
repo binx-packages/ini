@@ -1,0 +1,490 @@
+/*
+  php: reads a file as PHP's parse_ini_string does, oddities included: words
+  like `on` and `none`, constants, $\{names}, and calculations with bits, such as
+  `E_ALL & ~E_NOTICE`. By the rules of Zend/zend_ini_scanner.l and
+  zend_ini_parser.y.
+*/
+
+import reading.marks.{APOSTROPHE, BACKSLASH, BAD_SIGN, CLOSE, ENTRY, Found, KIND_BARE, KIND_NULL, KIND_TEXT, NEW_LINE, NO_BRACKET, NO_KEY, NO_QUOTE, OPEN, QUOTE, SECTION, TOO_LONG, failure, problem, start_of}
+import reading.options.{Options}
+import reading.php_words.{DOLLAR, SEMICOLON, EQUALS, CLOSE_BRACE, KIND_YES, is_end, is_blank, is_operator, is_name, ends_word, kind_of, number, is_number}
+
+// A $\{name} in the other value of a $\{name:-other}, or a `(` in another one.
+let DEEPEST = 50
+
+type Reader {
+  text: String
+  raw: Bool
+  typed: Bool
+  constants: Map[String, String]
+  names: Map[String, String]
+  // How many more bytes the values of names may give.
+  room: Int
+
+  at: Int
+  // Where the name of the last section ends.
+  close: Int = 0
+  // What was read last.
+  value: String = ""
+  kind: Int = 0
+  // Whether it was a word alone, without quotes: typed, `5` is a number then.
+  word: Bool = false
+  // The code of the first problem, and where it is.
+  wrong: Int = 0
+  wrong_at: Int = 0
+
+  items: List[Int] = []
+  found_names: List[String] = []
+  values: List[String] = []
+  kinds: List[Int] = []
+
+  // ================================================================ steps
+
+  // The sign some places further; the end of the text is the end of a line.
+  fn sign(self, further: Int) -> Int {
+    self.at + further < self.text.len() ? self.text.byte(self.at + further) : NEW_LINE
+  }
+
+  var fn fail(self, code: Int, at: Int) {
+    if self.wrong == 0 {
+      self.wrong = code
+      self.wrong_at = at
+    }
+  }
+
+  var fn skip_spaces(self) {
+    while is_blank(self.sign(0)) {
+      self.at++
+    }
+  }
+
+  // The first sign after the spaces here.
+  fn after_spaces(self) -> Int {
+    var i = 0
+    while is_blank(self.sign(i)) {
+      i++
+    }
+    self.sign(i)
+  }
+
+  private fn at_variable(self) -> Bool {
+    self.sign(0) == DOLLAR and self.sign(1) == 123
+  }
+
+  // ================================================================ the parts of a value
+
+  // $\{name} or $\{name:-other}: "" when nobody said what it is.
+  private var fn variable(self, depth: Int) {
+    let start = self.at
+    self.at += 2
+    let from = self.at
+    while is_name(self.sign(0)) and not (self.sign(0) == 58 and self.sign(1) == 45) {
+      self.at++
+    }
+    let name = self.text.slice(from, self.at).trim()
+    var other = ""
+    if self.sign(0) == 58 {
+      self.at += 2
+      self.pieces(CLOSE_BRACE, true, depth + 1)
+      other = self.value
+    }
+    if name == "" or self.sign(0) != CLOSE_BRACE {
+      self.fail(NO_BRACKET, start)
+      return
+    }
+    self.at++
+    self.value = self.names[name] ?? other
+    self.room -= self.value.len()
+    if self.room < 0 {
+      self.fail(TOO_LONG, start)
+    }
+  }
+
+  // Between double quotes, where `\"` and `\\` are the second sign.
+  private var fn quoted(self, depth: Int) {
+    let start = self.at
+    self.at++
+    var parts: List[String] = []
+    var from = self.at
+    while self.at < self.text.len() and self.sign(0) != QUOTE {
+      let c = self.sign(0)
+      let after = self.sign(1)
+      // The `\"` at the end of "C:\path\" isn't one.
+      let last = after == QUOTE and is_end(self.sign(2))
+      if c == BACKSLASH and not last and (after == QUOTE or after == BACKSLASH) {
+        parts.push(self.text.slice(from, self.at))
+        from = self.at + 1
+        self.at += 2
+      } else if self.at_variable() {
+        parts.push(self.text.slice(from, self.at))
+        self.variable(depth)
+        if self.wrong > 0 {
+          return
+        }
+        parts.push(self.value)
+        from = self.at
+      } else {
+        self.at++
+      }
+    }
+    if self.at >= self.text.len() {
+      self.fail(NO_QUOTE, start)
+      return
+    }
+    parts.push(self.text.slice(from, self.at))
+    self.at++
+    self.skip_spaces()
+    self.value = parts.join("")
+  }
+
+  private var fn single(self) {
+    let start = self.at
+    self.at++
+    while self.at < self.text.len() and self.sign(0) != APOSTROPHE {
+      self.at++
+    }
+    if self.at >= self.text.len() {
+      self.fail(NO_QUOTE, start)
+      return
+    }
+    self.value = self.text.slice(start + 1, self.at)
+    self.at++
+  }
+
+  // Quotes and $\{names}: the pieces that are written the same everywhere.
+  private var fn piece(self, depth: Int) {
+    if self.sign(0) == APOSTROPHE {
+      self.single()
+    } else if self.at_variable() {
+      self.variable(depth)
+    } else {
+      self.skip_spaces()
+      self.quoted(depth)
+    }
+  }
+
+  private fn at_piece(self) -> Bool {
+    self.sign(0) == APOSTROPHE or self.at_variable() or self.after_spaces() == QUOTE
+  }
+
+  /*
+    The name of a section, what stands between the brackets of `a[x]`, or the other
+    value of a $\{name}: up to `close`, which is left for who asked.
+  */
+  private var fn pieces(self, close: Int, constants: Bool, depth: Int) {
+    let start = self.at
+    var parts: List[String] = []
+    if depth > DEEPEST {
+      self.fail(BAD_SIGN, start)
+    }
+    while self.wrong == 0 and self.sign(0) != close {
+      if self.at_piece() {
+        self.piece(depth)
+        parts.push(self.value)
+        continue
+      }
+      let from = self.at
+      while not is_end(self.sign(0)) and self.sign(0) != SEMICOLON and self.sign(0) != close and self.sign(0) != QUOTE and self.sign(0) != APOSTROPHE and not self.at_variable() {
+        self.at += self.sign(0) == BACKSLASH and not is_end(self.sign(1)) and self.sign(1) < 128 ? 2 : 1
+      }
+      if self.at == from {
+        self.fail(NO_BRACKET, start)
+      }
+      let word = self.text.slice(from, self.at)
+      parts.push(constants ? self.constants[word] ?? word : word)
+    }
+    self.value = parts.join("")
+  }
+
+  /*
+    Pieces next to each other are one text, with the spaces between them but for
+    those beside double quotes. `on`, `off` and `null` only count alone.
+  */
+  private var fn string(self) {
+    let start = self.at
+    var parts: List[String] = []
+    var kind = KIND_TEXT
+    var count = 0
+    self.word = false
+    while self.wrong == 0 {
+      let c = self.sign(0)
+      let ahead = self.after_spaces()
+      if is_end(ahead) or ahead == SEMICOLON or is_operator(ahead) {
+        break
+      }
+      if c == EQUALS {
+        self.fail(BAD_SIGN, self.at)
+        return
+      }
+
+      let begin = self.at
+      var its = KIND_TEXT
+      if self.at_piece() {
+        self.piece(0)
+      } else if is_blank(c) {
+        self.skip_spaces()
+        self.value = self.text.slice(begin, self.at)
+        if kind < KIND_NULL {
+          parts.push(self.value)
+        }
+        continue
+      } else {
+        while not ends_word(self.sign(0)) and not self.at_variable() {
+          self.at++
+        }
+        let word = self.text.slice(begin, self.at)
+        self.word = count == 0
+        its = kind_of(word)
+        self.value = its == KIND_TEXT ? self.constants[word] ?? word : word
+        self.word = self.word and self.value == word
+      }
+      if count > 0 and (its >= KIND_NULL or kind >= KIND_NULL) {
+        self.fail(BAD_SIGN, begin)
+        return
+      }
+      kind = its
+      parts.push(self.value)
+      self.word = self.word and count == 0
+      count++
+    }
+    if count == 0 {
+      self.fail(BAD_SIGN, start)
+    }
+    self.value = parts.join("")
+    self.kind = count == 1 ? kind : KIND_TEXT
+    self.skip_spaces()
+  }
+
+  // One value of a calculation. After `~`, `!` and `(` there is another one.
+  private var fn operand(self, depth: Int) {
+    self.skip_spaces()
+    let c = self.sign(0)
+    if depth > DEEPEST {
+      self.fail(BAD_SIGN, self.at)
+    } else if c == 126 or c == 33 {
+      self.at++
+      self.operand(depth + 1)
+      self.only_numbers(self.at)
+      let n = number(self.value)
+      self.calculated(c == 126 ? -n - 1 : n == 0 ? 1 : 0)
+    } else if c == 40 {
+      self.at++
+      self.calculation(depth + 1)
+      self.only_numbers(self.at)
+      if self.sign(0) != 41 {
+        self.fail(BAD_SIGN, self.at)
+      }
+      self.at++
+      self.skip_spaces()
+    } else {
+      self.string()
+    }
+  }
+
+  // `on | 1` isn't allowed.
+  private var fn only_numbers(self, at: Int) {
+    if self.kind >= KIND_NULL {
+      self.fail(BAD_SIGN, at)
+    }
+  }
+
+  private var fn calculated(self, n: Int) {
+    self.value = "{n}"
+    self.kind = KIND_BARE
+  }
+
+  // Values with `|`, `&` and `^` between them, from left to right.
+  private var fn calculation(self, depth: Int) {
+    self.operand(depth)
+    while self.wrong == 0 and (self.sign(0) == 124 or self.sign(0) == 38 or self.sign(0) == 94) {
+      let operator = self.sign(0)
+      let place = self.at
+      self.only_numbers(place)
+      let left = number(self.value)
+      self.at++
+      self.operand(depth)
+      self.only_numbers(place)
+      let right = number(self.value)
+      self.calculated(operator == 124 ? left | right : operator == 38 ? left & right : left ^ right)
+    }
+  }
+
+  // ================================================================ a whole value
+
+  private var fn read_raw(self) {
+    let from = self.at
+    var comment = -1
+    while not is_end(self.sign(0)) {
+      if self.sign(0) == SEMICOLON and comment < 0 {
+        comment = self.at
+      } else if self.sign(0) == QUOTE and self.text.byte(from) == QUOTE {
+        comment = -1
+      }
+      self.at++
+    }
+    var to = comment < 0 ? self.at : comment
+    while to > from and is_blank(self.text.byte(to - 1)) {
+      to -= 1
+    }
+    let quotes = to - from > 1 and self.text.byte(from) == QUOTE and self.text.byte(to - 1) == QUOTE
+    self.value = quotes ? self.text.slice(from + 1, to - 1) : self.text.slice(from, to)
+  }
+
+  // After the `=`.
+  var fn read_value(self) {
+    self.skip_spaces()
+    self.value = ""
+    self.kind = KIND_TEXT
+    if is_end(self.sign(0)) or self.sign(0) == SEMICOLON {
+      return
+    }
+    if self.raw {
+      self.read_raw()
+      return
+    }
+
+    self.calculation(0)
+    if self.wrong == 0 and not is_end(self.sign(0)) and self.sign(0) != SEMICOLON {
+      self.fail(BAD_SIGN, self.at)
+    }
+    if self.kind >= KIND_YES {
+      let yes = self.kind == KIND_YES
+      self.value = self.typed ? (yes ? "true" : "false") : yes ? "1" : ""
+      self.kind = KIND_BARE
+    } else if self.kind == KIND_NULL {
+      self.value = ""
+    } else if self.word and self.typed and is_number(self.value) {
+      self.kind = KIND_BARE
+    }
+  }
+
+  // [name], up to after its bracket.
+  var fn read_section(self) {
+    let start = self.at
+    self.at++
+    if self.raw {
+      let from = self.at
+      while not is_end(self.sign(0)) and self.sign(0) != CLOSE {
+        self.at++
+      }
+      self.value = self.text.slice(from, self.at)
+    } else {
+      self.pieces(CLOSE, false, 0)
+    }
+    if self.sign(0) != CLOSE {
+      self.fail(NO_BRACKET, start)
+    }
+    self.close = self.at
+    self.at++
+    self.skip_spaces()
+  }
+
+  // A key, with what stands between its brackets when it has some: `a[x]`.
+  var fn read_key(self) {
+    let start = self.at
+    while is_name(self.sign(0)) {
+      self.at++
+    }
+    let name = self.text.slice(start, self.at).trim()
+    if name == "" or (kind_of(name) >= KIND_NULL and not is_blank(self.text.byte(start))) {
+      self.fail(NO_KEY, start)
+      return
+    }
+    if self.sign(0) != OPEN {
+      if self.after_spaces() == EQUALS {
+        self.skip_spaces()
+      }
+      self.value = name
+      return
+    }
+    self.at++
+    self.skip_spaces()
+    self.pieces(CLOSE, true, 0)
+    self.value = "{name}[{self.value}]"
+    self.at++
+    self.skip_spaces()
+    if self.sign(0) != EQUALS {
+      self.fail(BAD_SIGN, self.at)
+    }
+  }
+
+  // Notes down a section or a key, whose value is the last one that was read.
+  var fn add(self, what: Int, places: List[Int], name: String) {
+    self.items.push(what)
+    self.items.push(places[0])
+    self.items.push(self.at)
+    for i in 1..5 {
+      self.items.push(places[i])
+    }
+    self.items.push(0)
+    self.found_names.push(name)
+    self.values.push(what == SECTION ? "" : self.value)
+    if self.typed {
+      self.kinds.push(self.kind)
+    }
+  }
+}
+
+// ================================================================ the file
+
+fn read(text: String, o: Options) -> Found! {
+  var s = Reader(
+    text: text,
+    raw: o.dialect == options.PhpRaw,
+    typed: o.dialect == options.PhpTyped,
+    constants: o.constants,
+    names: o.names,
+    room: o.max_inside,
+    at: start_of(text),
+  )
+  while s.at < text.len() and s.wrong == 0 {
+    let line = s.at
+    var first = s.sign(0)
+    // Spaces are a part of a key, which makes ` on = 5` one and `on = 5` none. Tabs
+    // aren't.
+    if is_blank(first) {
+      first = s.after_spaces()
+      s.skip_spaces()
+      if is_name(first) and not text.slice(line, s.at).contains("\t") {
+        s.at = line
+      }
+    }
+    if first == SEMICOLON {
+      while not is_end(s.sign(0)) {
+        s.at++
+      }
+    }
+    if is_end(first) or first == SEMICOLON {
+      s.at++
+      continue
+    }
+
+    let start = s.at
+    if first == OPEN {
+      s.read_section()
+      s.add(SECTION, [line, start + 1, s.close, s.close, s.close], s.value)
+      continue
+    }
+    s.read_key()
+    let name = s.value
+    let name_to = s.at
+    if s.wrong > 0 or s.sign(0) != EQUALS {
+      // A key alone says nothing.
+      continue
+    }
+    s.at++
+    s.skip_spaces()
+    let from = s.at
+    s.read_value()
+    let to = s.at
+    while not is_end(s.sign(0)) {
+      s.at++
+    }
+    s.at = s.at < text.len() ? s.at + 1 : s.at
+    s.add(ENTRY, [line, start, name_to, from, to], name)
+  }
+  if s.wrong > 0 {
+    failure(text, s.wrong_at, problem(s.wrong))?
+  }
+  Found(s.items, s.found_names, s.values, s.kinds)
+}

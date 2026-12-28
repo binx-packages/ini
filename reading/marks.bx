@@ -1,0 +1,183 @@
+/*
+  marks: what the readers of the dialects share. A reader goes over the bytes of
+  a file once and says where the sections, the keys and the values are, without
+  making any text: this is the part that BinX makes quickest.
+
+  It gives 8 Ints for each section and each key: SECTION or ENTRY, where it starts
+  and where the line after it does, where its name starts and ends, where its
+  value starts and ends, and how the value is read (the HOW_ numbers).
+
+  When a line can't be read, the last 8 are WRONG, the byte, and which problem.
+*/
+
+let SIZE = 8
+
+let WRONG = 0
+let SECTION = 1
+let ENTRY = 2
+
+// ================================================================ how a value is read
+
+// These add up. With none of them, a value is a piece of the file.
+let HOW_ESCAPES = 1
+// Over several lines, each but the last with a `\`.
+let HOW_JOINED = 2
+// Over several lines, the others further to the right.
+let HOW_INDENTED = 4
+// With quotes that open and close anywhere.
+let HOW_QUOTES = 8
+// A key without a value.
+let HOW_BARE = 16
+// Between " (32), ' (64) or long quotes (96).
+let HOW_DOUBLE = 32
+let HOW_SINGLE = 64
+let HOW_LONG = 96
+// Only `\"` and `\\` are escapes.
+let HOW_FEW = 128
+// The name has escapes too.
+let HOW_NAME = 256
+
+// ================================================================ what's wrong
+
+let NO_SEPARATOR = 1
+let NO_KEY = 2
+let NO_BRACKET = 3
+let AFTER_SECTION = 4
+let NO_QUOTE = 5
+let BAD_ESCAPE = 6
+let BAD_KEY = 7
+let BAD_SIGN = 8
+let BAD_UNICODE = 9
+let TOO_LONG = 10
+
+fn problem(code: Int) -> String {
+  match code {
+    1 -> "there is no value here, nor what stands before one, like `=`"
+    2 -> "the key is missing before this"
+    3 -> "the name of this section isn't closed with a `]`"
+    4 -> "only a comment can follow the name of a section on its line"
+    5 -> "the quotes that open here aren't closed"
+    6 -> "this `\\` isn't followed by a sign that has a meaning"
+    7 -> "a key has only letters, digits and `-` here, and starts with a letter"
+    8 -> "this has no place here without quotes"
+    9 -> "four hexadecimal digits have to follow `\\u`"
+    _ -> "the values that stand for others give more text than `max_inside` lets them"
+  }
+}
+
+// ================================================================ signs
+
+let NEW_LINE = 10
+let RETURN = 13
+let QUOTE = 34
+let APOSTROPHE = 39
+let OPEN = 91
+let BACKSLASH = 92
+let CLOSE = 93
+
+// A space, a tab, or the "\r" of a line from Windows.
+@inline
+fn is_space(c: Int) -> Bool {
+  c == 32 or (c >= 9 and c <= 13 and c != NEW_LINE)
+}
+
+// Where the text starts, after the mark that some editors put before it.
+fn start_of(text: String) -> Int {
+  text.len() >= 3 and text.byte(0) == 0xEF and text.byte(1) == 0xBB and text.byte(2) == 0xBF ? 3 : 0
+}
+
+// Where a line ends: at its "\n", or at the end of the text.
+@inline
+fn end_of_line(text: String, from: Int) -> Int {
+  var i = from
+  while i < text.len() and text.byte(i) != NEW_LINE {
+    i++
+  }
+  i
+}
+
+@inline
+fn past_spaces(text: String, from: Int, to: Int) -> Int {
+  var i = from
+  while i < to and is_space(text.byte(i)) {
+    i++
+  }
+  i
+}
+
+// Where what stands before `to` ends, without the spaces after it.
+@inline
+fn before_spaces(text: String, from: Int, to: Int) -> Int {
+  var i = to
+  while i > from and is_space(text.byte(i - 1)) {
+    i -= 1
+  }
+  i
+}
+
+// Where a sign is, from one place up to another; -1 when it isn't there. With
+// `escapes`, the one after a `\` doesn't count.
+@inline
+fn find(text: String, from: Int, to: Int, sign: Int, escapes: Bool) -> Int {
+  var i = from
+  while i < to {
+    let c = text.byte(i)
+    if c == sign {
+      return i
+    }
+    i += escapes and c == BACKSLASH ? 2 : 1
+  }
+  -1
+}
+
+/*
+  What a reader found, with the texts: for the number `i`, `items` has 8 Ints from
+  `8 * i` on.
+
+  - names   of each section and key
+  - values  "" for a section
+  - kinds   for PhpTyped, what each value is: one of the KIND_ numbers. Empty for
+            the other dialects, whose values are all texts
+*/
+type Found {
+  items: List[Int]
+  names: List[String]
+  values: List[String]
+  kinds: List[Int] = []
+}
+
+let KIND_TEXT = 0
+// A number or a Bool, as it's written.
+let KIND_BARE = 1
+let KIND_NULL = 2
+
+// "line 3, column 8: ...", with the line, the column and the path as fields too.
+fn failure(text: String, at: Int, what: String) -> ! {
+  let line = line_of(text, at)
+  let column = column_of(text, at)
+  Invalid("line {line}, column {column}: {what}", {"line": "{line}", "column": "{column}"})
+}
+
+// The number of the line that has this byte, from 1.
+fn line_of(text: String, at: Int) -> Int {
+  var line = 1
+  for i in 0..at < text.len() ? at : text.len() {
+    line += text.byte(i) == NEW_LINE ? 1 : 0
+  }
+  line
+}
+
+// How many characters into its line a byte is, from 1.
+fn column_of(text: String, at: Int) -> Int {
+  var from = at < text.len() ? at : text.len()
+  let end = from
+  while from > 0 and text.byte(from - 1) != NEW_LINE {
+    from -= 1
+  }
+  from = from == 0 ? start_of(text) : from
+  var column = 1
+  for i in from..end {
+    column += text.byte(i) & 0xC0 == 0x80 ? 0 : 1
+  }
+  column
+}

@@ -1,0 +1,104 @@
+/*
+  inside_test: values that stand for others, and files made to never end.
+*/
+
+import helping.{assert_fails, told}
+import ini
+
+private fn dollar() -> ini.Options {
+  var o = ini.Options()
+  o.inside = ini.Dollar
+  o
+}
+
+fn test_off_unless_asked() {
+  for d in [ini.Usual, ini.Python, ini.Git, ini.Properties] {
+    assert_eq(told("[a]\nx = $\{y} %(y)s\ny = 1", ini.options(d)).contains("$\{y} %(y)s"), true)
+  }
+}
+
+fn test_dollar() {
+  let text = "base = /srv\nhome = $\{base}/app\n[log]\ndir = $\{:home}/log\nbase = here\nfile = $\{dir}/$\{server.tls:name}.log $\{base}\n[server.tls]\nname = x$$y$z$\n"
+  assert_eq(told(text, dollar()), '{"base":"/srv","home":"/srv/app","log":{"dir":"/srv/app/log","base":"here","file":"/srv/app/log/x$y$z$.log here"},"server":{"tls":{"name":"x$y$z$"}}}')
+
+  // Those before the first section are for all of them.
+  assert_eq(told("base = /srv\n[a]\nx = $\{base}/x", dollar()), '{"base":"/srv","a":{"x":"/srv/x"}}')
+
+  // The names that the program gives, after those of the file.
+  var o = dollar()
+  o.names = {"HOME": "/home/x", "base": "no"}
+  assert_eq(told("base = /srv\na = $\{HOME}$\{base}", o), '{"base":"/srv","a":"/home/x/srv"}')
+  // For Java, `a:b` can be a key.
+  var java = ini.options(ini.Properties)
+  java.inside = ini.Dollar
+  assert_eq(told("db.host=h\ndb.url=x://$\{db.host}/$\{a:b}\na\\:b=c", java), '{"db.host":"h","db.url":"x://h/c","a:b":"c"}')
+}
+
+fn test_sections_around() {
+  var o = dollar()
+  o.inherits = true
+  o.shared_section = "all"
+  let text = "[all]\nroot = /all\nlog = $\{root}/log\n[a]\nroot = /a\npath = $\{log}!\n[a.b]\nfile = $\{root}/$\{log}\n"
+  assert_eq(told(text, o), '{"all":{"root":"/all","log":"/all/log"},"a":{"root":"/a","path":"/a/log!","log":"/a/log","b":{"file":"/a//a/log","root":"/a","path":"/a/log!","log":"/a/log"}}}')
+}
+
+// What needs a key that only the others have is fine for them.
+fn test_shared_values_that_need_the_others() -> ! {
+  var o = ini.options(ini.Python)
+  o.inside = ini.Percent
+  let doc = ini.open_with("[DEFAULT]\nlog = %(root)s/log\nx = 100%%\n[a]\nroot = /a\n", o)?
+  assert_eq("{doc.section("a").get("log") ?? ""} {doc.section("DEFAULT").get("log") ?? ""} {doc.section("DEFAULT").get("x") ?? ""}", "/a/log %(root)s/log 100%")
+}
+
+fn test_what_cannot_be() {
+  let o = dollar()
+  assert_fails(ini.open_with("a = 1\nb = $\{c}\nc = $\{d}\nd = $\{b}", o), "line 2, column 5: this value stands for itself: b -> c -> d -> b")
+  assert_fails(ini.open_with("a = $\{a}", o), "a -> a")
+  assert_fails(ini.open_with("a = $\{nope}", o), "`nope` stands for nothing: it isn't a key here, nor one of `names`")
+  assert_fails(ini.open_with("a = $\{no:pe}", o), "`no:pe` stands for nothing")
+  assert_eq(told("a = $\{a", o), '{"a":"${a"}')
+  var text = "a0 = x\n"
+  for i in 1..40 {
+    text += "a{i} = $\{a{i - 1}}\n"
+  }
+  assert_eq(ini.valid(text, o), true)
+  var up = ""
+  for i in 1..41 {
+    up += "a{i - 1} = $\{a{i}}\n"
+  }
+  assert_fails(ini.open_with(up + "a40 = x", o), "one inside the other: `max_depth` allows 32")
+}
+
+// Each value ten times the one before: 10 lines would make 10 GB.
+fn test_a_file_that_grows() {
+  for empty in [true, false] {
+    var text = "a0 = {empty ? "" : "xxxxxxxxxx"}\n"
+    for i in 1..30 {
+      text += "a{i} = {"$\{a{i - 1}}".repeat(10)}\n"
+    }
+    let got = ini.open_with(text, dollar())
+    if empty {
+      assert_eq(told(text, dollar()).contains("\"a29\":\"\""), true)
+    } else {
+      assert_fails(got, "the values that stand for others give more text than `max_inside` lets them")
+    }
+  }
+
+  // Many sections, each with its own copy of what they share.
+  var o = dollar()
+  o.shared_section = "all"
+  o.max_inside = 1_000_000
+  var text = "[all]\nbig = $\{x}{"y".repeat(5_000)}\nx = 1\n"
+  for i in 0..1_000 {
+    text += "[s{i}]\nx = {i}\n"
+  }
+  assert_fails(ini.open_with(text, o), "more text than")
+  var many = "[all]\nx=1\n"
+  for i in 0..2_000 {
+    many += "k{i} = 1\n"
+  }
+  for i in 0..2_000 {
+    many += "[s{i}]\n"
+  }
+  assert_fails(ini.open_with(many, o), "more text than")
+}

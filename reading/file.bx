@@ -1,0 +1,233 @@
+/*
+  file: a text that was read, with its sections and keys by name.
+*/
+
+import reading.marks.{Found, SECTION, SIZE, failure}
+import reading.options.{Options}
+import reading.texts
+
+/*
+  - found        what the reader found
+  - number_of    the number of each section by its name; 0 is what stands before
+                 the first one. A section that doesn't count, as another one with
+                 its name does, still has a number of its own
+  - section      the section that each item is in
+  - names        the name of each section, by its number
+  - places       where each section starts, which can be several times
+  - keys         the items of each section that are keys
+  - first        the first item of a key, by the number of its section and its name
+  - last         the last one, by the number of the first
+  - next         the next one with the same name, or -1
+  - inside       for the values that stand for others, their texts, by the section
+                 that asks and the item
+*/
+type File {
+  text: String
+  options: Options
+  found: Found
+  number_of: Map[String, Int] = {}
+  section: List[Int] = []
+  names: List[String] = [""]
+  places: List[List[Int]] = [[]]
+  keys: List[List[Int]] = [[]]
+  first: Map[String, Int] = {}
+  last: Map[Int, Int] = {}
+  next: List[Int] = []
+  inside: Map[Int, String] = {}
+
+  fn count(self) -> Int {
+    self.found.names.len()
+  }
+
+  fn is_section(self, i: Int) -> Bool {
+    self.found.items[i * SIZE] == SECTION
+  }
+
+  // One of the 8 Ints of an item: see marks.bx.
+  fn mark(self, i: Int, which: Int) -> Int {
+    self.found.items[i * SIZE + which]
+  }
+
+  // The number of a section; -1 when there's none.
+  fn numbered(self, name: String) -> Int {
+    name == "" ? 0 : self.number_of[section_id(name, self.options)] ?? -1
+  }
+
+  // The items of a key in one section, in the order of the file, without those
+  // that another one replaces.
+  fn items(self, section: Int, key: String) -> List[Int] {
+    var out: List[Int] = []
+    let php = options.is_php(self.options)
+    let name = php ? family(key) : key
+    var i = self.first["{section}\n{key_id(name, self.options)}"] ?? -1
+    while i >= 0 {
+      if name == key or self.found.names[i] == key {
+        out.push(i)
+      }
+      i = self.next[i]
+    }
+    if out.len() < 2 or (php and name == key) {
+      return out
+    }
+    match self.options.twice {
+      AllCount -> out
+      FirstCounts -> [out[0]]
+      _ -> [out[out.len() - 1]]
+    }
+  }
+
+  // The sections where a key of this one can be: itself, those around it, and the
+  // one that all share.
+  fn around(self, section: Int) -> List[Int] {
+    var out = [section]
+    let child = self.options.child
+    if self.options.inherits and child != "" {
+      var name = self.names[section]
+      while name.contains(child) {
+        name = name.slice(0, last_of(name, child))
+        let number = self.numbered(name)
+        if number > 0 {
+          out.push(number)
+        }
+      }
+    }
+    let shared = self.options.shared_section == "" ? -1 : self.numbered(self.options.shared_section)
+    if shared >= 0 and shared != section {
+      out.push(shared)
+    }
+    out
+  }
+
+  // The items of a key, where it's found first.
+  fn look(self, section: Int, key: String) -> List[Int] {
+    if section < 0 {
+      return []
+    }
+    let own = self.items(section, key)
+    if own.len() > 0 or (self.options.shared_section == "" and not self.options.inherits) {
+      return own
+    }
+    for s in self.around(section) {
+      let there = self.items(s, key)
+      if there.len() > 0 {
+        return there
+      }
+    }
+    []
+  }
+
+  // The value of an item, for the section that asks.
+  fn value(self, section: Int, i: Int) -> String {
+    if self.inside.len() == 0 {
+      return self.found.values[i]
+    }
+    let count = self.count()
+    self.inside[section * count + i] ?? self.inside[self.section[i] * count + i] ?? self.found.values[i]
+  }
+}
+
+// ================================================================ names
+
+// `a[x]` and `a[]` are both of the list `a`.
+fn family(key: String) -> String {
+  key.ends_with("]") ? key.split("[")[0] : key
+}
+
+fn key_id(name: String, o: Options) -> String {
+  o.any_case_keys ? name.lower() : name
+}
+
+fn section_id(name: String, o: Options) -> String {
+  if o.dialect == options.Git {
+    // What stands after the first `.` is a text like any other.
+    let dot = name.find(".") ?? name.len()
+    return name.slice(0, dot).lower() + name.slice(dot, name.len())
+  }
+  o.any_case_sections ? name.lower() : name
+}
+
+fn last_of(text: String, what: String) -> Int {
+  let parts = text.split(what)
+  text.len() - parts[parts.len() - 1].len() - what.len()
+}
+
+// ================================================================ reading
+
+fn read(text: String, o: Options) -> File! {
+  if o.max_size > 0 and text.len() > o.max_size {
+    return Invalid("the text has {text.len()} bytes, and `max_size` allows {o.max_size}", {"line": "1", "column": "1"})
+  }
+  index(text, o, texts.read(text, o)?)
+}
+
+// A file by its names, once a reader has been over it.
+fn index(text: String, o: Options, found: Found) -> File! {
+  let php = options.is_php(o)
+  var f = File(text, o, found)
+  var now = 0
+  var seen = false
+  for i in 0..found.names.len() {
+    let name = found.names[i]
+    f.next.push(-1)
+    if found.items[i * SIZE] == SECTION {
+      seen = true
+      let id = section_id(name, o)
+      if o.child != "" and o.dialect != options.Git and name.len() > o.max_depth and name.split(o.child).len() > o.max_depth {
+        failure(text, found.items[i * SIZE + 3], "the section `{short(name)}` is inside too many others: `max_depth` allows {o.max_depth}")?
+      }
+      let before = name == "" ? 0 : f.number_of[id] ?? -1
+      if before > 0 and o.sections_twice == options.Refused and name != o.shared_section {
+        failure(text, found.items[i * SIZE + 3], "the section `{short(name)}` is here a second time")?
+      }
+      now = before
+      if before < 0 or (before > 0 and (o.sections_twice == options.LastCounts or o.sections_twice == options.FirstCounts)) {
+        now = f.names.len()
+        f.names.push(name)
+        f.places.push([])
+        f.keys.push([])
+        if before < 0 or o.sections_twice == options.LastCounts {
+          f.number_of[id] = now
+        }
+      }
+      f.places[now].push(i)
+      f.section.push(now)
+      continue
+    }
+
+    f.section.push(now)
+    if o.needs_section and not seen {
+      failure(text, found.items[i * SIZE + 3], "the key `{short(name)}` is in no section: there has to be one like `[name]` before it")?
+    }
+    f.keys[now].push(i)
+    let base = php ? family(name) : name
+    let id = "{now}\n{key_id(base, o)}"
+    match f.first[id] {
+      none -> f.first[id] = i
+      some(first) -> {
+        if o.twice == options.Refused {
+          failure(text, found.items[i * SIZE + 3], "the key `{short(name)}` is here a second time in its section")?
+        }
+        if php and (base == name or found.names[first] == base) {
+          // `a = 1` replaces all that `a[] = 1` said before, and the other way.
+          f.first[id] = i
+        } else {
+          f.next[f.last[first] ?? first] = i
+          f.last[first] = i
+        }
+      }
+    }
+  }
+  f
+}
+
+// A name in a message, at most 60 characters or so of it.
+fn short(name: String) -> String {
+  if name.len() <= 60 {
+    return name
+  }
+  var end = 57
+  while name.byte(end) & 0xC0 == 0x80 {
+    end -= 1
+  }
+  name.slice(0, end) + "..."
+}

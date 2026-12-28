@@ -1,0 +1,65 @@
+/*
+  montreal: the settings of a cafe: read them, change them, and read one for PHP.
+
+    binx run montreal.bx
+*/
+
+import ini
+
+let FILE = "; the cafe on Saint-Denis
+name = Cafe du Parc
+city = Montreal
+
+[server]
+# keep in step with the proxy
+port    = 8080  ; public
+timeout = 1m30s
+
+[menu]
+hot  = latte, cortado
+cold = iced tea
+"
+
+type Server {
+  port: Int
+  timeout: String
+  ssl: Bool = false
+}
+
+type Cafe {
+  name: String
+  city: String
+  server: Server
+  menu: Map[String, List[String]]
+}
+
+fn main() -> ! {
+  // Into a type.
+  let cafe: Cafe = ini.read(FILE)
+  print("{cafe.name}, {cafe.city}, on port {cafe.server.port}")
+  for part in cafe.menu.keys() {
+    print("  {part}: {(cafe.menu[part] ?? []).join(" and ")}")
+  }
+
+  // By name.
+  let doc = ini.open(FILE)
+  print("waits {doc.section("server").key("timeout").ms() ?? 0} ms")
+
+  // A change leaves all the rest as it was.
+  let new = doc.section("server").set("port", 9000).section("menu").set("cold", ["iced tea", "lemonade"])
+  print("\n{new.text()}")
+
+  // What is wrong, with its place.
+  let wrong = new.section("server").set("port", "ninety")
+  match read_cafe(wrong.text()) {
+    ok(_) -> print("fine")
+    err(e) -> print(ini.explain(wrong.text(), e))
+  }
+
+  // The same words mean other things for PHP.
+  print("\n{ini.to_json_with("debug = on\nhosts[] = a\nhosts[] = b", ini.options(ini.Php))}")
+}
+
+fn read_cafe(text: String) -> Cafe! {
+  ini.read(text)
+}

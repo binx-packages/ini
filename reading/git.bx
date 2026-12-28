@@ -1,0 +1,164 @@
+/*
+  git: the reader for .gitconfig and .gitmodules, by the rules of `git help
+  config`. Quotes open and close anywhere in a value, a comment starts at any `#`
+  or `;` outside them, and a key can follow a section on its line.
+*/
+
+import reading.marks.{
+  AFTER_SECTION, BACKSLASH, BAD_ESCAPE, BAD_KEY, CLOSE, ENTRY, HOW_BARE, HOW_ESCAPES, HOW_JOINED, HOW_NAME, HOW_QUOTES,
+  NEW_LINE, NO_BRACKET, NO_QUOTE, OPEN, QUOTE, RETURN, SECTION, WRONG, end_of_line, is_space, past_spaces, start_of
+}
+
+@inline
+private fn is_letter(c: Int) -> Bool {
+  (c | 32) >= 97 and (c | 32) <= 122
+}
+
+@inline
+private fn is_name(c: Int) -> Bool {
+  is_letter(c) or c == 45 or (c >= 48 and c <= 57)
+}
+
+@inline
+private fn is_comment(c: Int) -> Bool {
+  c == 35 or c == 59
+}
+
+fn scan(text: String) -> List[Int] {
+  var out: List[Int] = []
+  let size = text.len()
+  var i = start_of(text)
+  var problem = 0
+  var at = 0
+  while i < size {
+    let line = i
+    let end = end_of_line(text, i)
+    i = past_spaces(text, i, end)
+    let c = i < end ? text.byte(i) : 35
+    if is_comment(c) {
+      i = end + 1
+      continue
+    }
+    let name = i
+    at = i
+
+    if c == OPEN {
+      // [name], or [name "anything"].
+      i = past_spaces(text, i + 1, end)
+      let from = i
+      while i < end and (is_name(text.byte(i)) or text.byte(i) == 46) {
+        i++
+      }
+      var to = i
+      var how = 0
+      let after = past_spaces(text, i, end)
+      if after > i and after < end and text.byte(after) == QUOTE {
+        i = after + 1
+        while i < end and text.byte(i) != QUOTE {
+          how |= text.byte(i) == BACKSLASH ? HOW_NAME : 0
+          i += text.byte(i) == BACKSLASH ? 2 : 1
+        }
+        how |= HOW_QUOTES
+        to = i
+        i++
+      }
+      if to == from or i >= end or text.byte(i) != CLOSE {
+        problem = NO_BRACKET
+        break
+      }
+      i++
+      let more = past_spaces(text, i, end)
+      let alone = more == end or is_comment(text.byte(more))
+      i = alone ? (end < size ? end + 1 : size) : i
+      out.push(SECTION)
+      out.push(line)
+      out.push(i)
+      out.push(from)
+      out.push(to)
+      out.push(to)
+      out.push(to)
+      out.push(how)
+      if not alone and not is_letter(text.byte(more)) {
+        problem = AFTER_SECTION
+        at = more
+        break
+      }
+      continue
+    }
+
+    while i < end and is_name(text.byte(i)) {
+      i++
+    }
+    let name_to = i
+    i = past_spaces(text, i, end)
+    if not is_letter(c) or (i < end and text.byte(i) != 61) {
+      problem = BAD_KEY
+      at = is_letter(c) ? i : at
+      break
+    }
+    var from = i
+    var to = i
+    var how = HOW_BARE
+    var next = end
+    if i < end and text.byte(i) == 61 {
+      i = past_spaces(text, i + 1, end)
+      from = i
+      to = i
+      how = 0
+      var quoted = false
+      while i < size and text.byte(i) != NEW_LINE and (quoted or not is_comment(text.byte(i))) {
+        let its = text.byte(i)
+        if its == BACKSLASH {
+          let after = i + 1 < size ? text.byte(i + 1) : NEW_LINE
+          how |= HOW_ESCAPES
+          if after == NEW_LINE or (after == RETURN and i + 2 < size and text.byte(i + 2) == NEW_LINE) {
+            how |= HOW_JOINED
+            i += after == NEW_LINE ? 2 : 3
+            i = i > size ? size : i
+            continue
+          }
+          if after != BACKSLASH and after != QUOTE and after != 110 and after != 116 and after != 98 {
+            problem = BAD_ESCAPE
+            at = i
+            break
+          }
+          i += 2
+          to = i
+          continue
+        }
+        if its == QUOTE {
+          quoted = not quoted
+          how |= HOW_QUOTES
+        }
+        i++
+        to = quoted or not is_space(its) ? i : to
+      }
+      if problem == 0 and quoted {
+        problem = NO_QUOTE
+        at = from
+      }
+      if problem > 0 {
+        break
+      }
+      next = end_of_line(text, i)
+    }
+    i = next < size ? next + 1 : size
+    out.push(ENTRY)
+    out.push(line)
+    out.push(i)
+    out.push(name)
+    out.push(name_to)
+    out.push(from)
+    out.push(to)
+    out.push(how)
+  }
+  if problem > 0 {
+    out.push(WRONG)
+    out.push(at)
+    out.push(problem)
+    for _ in 0..5 {
+      out.push(0)
+    }
+  }
+  out
+}

@@ -1,0 +1,227 @@
+/*
+  ini: reads, changes and writes simple settings files: .ini, .cfg, .conf,
+  .gitconfig, .properties, and those of PHP and Python.
+
+    import ini
+
+    type Settings {
+      city: String = "Montreal"
+      port: Int
+    }
+
+    let s: Settings = ini.read(text)                 // your own type
+    let doc = ini.open(text)                         // by name
+    print(doc.section("server").get("port") ?? "")
+    print(ini.encode(s))                             // the text of a file
+
+    let new = doc.section("server").set("port", 80)  // keeps comments and layout
+    fs.write("app.ini", new.text())
+
+  No two programs write these files in the same way: `ini.options(ini.Php)` has the
+  rules of PHP, and each rule can be changed.
+
+  Contents:
+    - reading into your own type
+    - reading into a tree
+    - writing
+    - a file open for changes
+    - bytes
+
+  The work is in three folders. In reading: options (the rules), usual, php, git
+  and properties (from bytes to marks), texts (from marks to names and values),
+  file (looking things up), inside (values that stand for others), tree, shape and
+  fill (filling a type). In writing: pieces, write and edit. In document: the types
+  that `open` gives.
+*/
+
+import json
+import jsonvalue
+import reading.file.{File}
+import reading.fill
+import reading.inside
+import reading.shape
+import reading.texts
+import reading.tree
+
+export document.document.{Document, Section}
+export document.key.{Key}
+export reading.options.{Continued, Dialect, Escapes, Inside, Options, Twice, options}
+export writing.write.{Lists, WriteOptions}
+
+private fn opened(text: String, o: Options) -> File! {
+  inside.resolved(file.read(text, o)?)
+}
+
+// ================================================================ reading into your own type
+
+/*
+  Fills the type its result goes to: what stands before the first section goes into
+  its texts, numbers and lists, and each section into a field that has fields.
+  Invalid when it doesn't fit, with the line of each thing that's wrong.
+
+    let s: Settings = ini.read(text)
+*/
+fn read[T](text: String) -> T! {
+  read_with(text, Options())
+}
+
+fn read_with[T](text: String, o: Options) -> T! {
+  fill.fill(tree.of(opened(text, o)?, true)?, 0, fn(s) => s)
+}
+
+// The names that `json` and `toml` have for the same two.
+fn decode[T](text: String) -> T! {
+  read_with(text, Options())
+}
+
+fn decode_with[T](text: String, o: Options) -> T! {
+  read_with(text, o)
+}
+
+/*
+  `base` with what the file says instead of its own values: a section goes into the
+  field that is there, key by key, and the rest stays.
+
+    let s = ini.read_over(Settings(port: 8080), text)
+*/
+fn read_over[T](base: T, text: String) -> T! {
+  read_over_with(base, text, Options())
+}
+
+fn read_over_with[T](base: T, text: String, o: Options) -> T! {
+  let below = jsonvalue.parse(json.encode_with_secrets(base))?
+  let t = tree.of(opened(text, o)?, true)?
+  fill.fill(t, 0, fn(s) => over(below, jsonvalue.parse(s) catch jsonvalue.Null).encode())
+}
+
+// `top` put over `base`: objects key by key, anything else whole.
+private fn over(base: jsonvalue.Value, top: jsonvalue.Value) -> jsonvalue.Value {
+  if not base.is_object() or not top.is_object() {
+    return top
+  }
+  var out = base
+  let keys = top.keys()
+  let items = top.items()
+  for i in 0..keys.len() {
+    out = out.with(keys[i], over(base.get(keys[i]) ?? jsonvalue.Null, items[i]))
+  }
+  out
+}
+
+/*
+  A failure with the lines it's about, to show to a person:
+
+    line 3, column 8: `server.port` must be a whole number, and it is `80a`
+      |
+    3 | port = 80a
+      |        ^
+*/
+fn explain(text: String, e: Error) -> String {
+  let count = (e.fields["count"] ?? "1").to_int() ?? 1
+  let rows = text.replace("\r\n", "\n").split("\n")
+  var out: List[String] = []
+  for i in 0..count {
+    let mark = i == 0 ? "" : "_{i + 1}"
+    let line = (e.fields["line" + mark] ?? "").to_int() ?? 0
+    let column = (e.fields["column" + mark] ?? "").to_int() ?? 0
+    let row = line < 1 or line > rows.len() or column < 1 ? "" : picture(rows[line - 1], line, column)
+    out.push((e.fields["message" + mark] ?? e.message) + row)
+  }
+  out.join("\n\n")
+}
+
+private fn picture(row: String, line: Int, column: Int) -> String {
+  let margin = " ".repeat("{line}".len())
+  "\n{margin} |\n{line} | {row.replace("\t", " ")}\n{margin} | {" ".repeat(column - 1)}^"
+}
+
+// ================================================================ reading into a tree
+
+/*
+  A file of any shape as a `jsonvalue.Value`: an object for each section, and a text
+  for each value. PhpTyped is the only one with numbers, Bools and nulls.
+*/
+fn parse(text: String) -> jsonvalue.Value! {
+  parse_with(text, Options())
+}
+
+fn parse_with(text: String, o: Options) -> jsonvalue.Value! {
+  jsonvalue.parse(to_json_with(text, o)?)
+}
+
+// The same as JSON text, on one line.
+fn to_json(text: String) -> String! {
+  to_json_with(text, Options())
+}
+
+fn to_json_with(text: String, o: Options) -> String! {
+  shape.json_of(tree.of(opened(text, o)?, false)?, 0, false)
+}
+
+// Whether a text can be read with these rules.
+fn valid(text: String, o: Options) -> Bool {
+  match opened(text, o) {
+    ok(_) -> true
+    err(_) -> false
+  }
+}
+
+// ================================================================ writing
+
+/*
+  Any value with fields as the text of a file: your own types and Maps, as
+  `json.encode` takes them. Fields marked `#[Sensitive]` are written "[hidden]":
+  `from_json(json.encode_with_secrets(v))` writes them. Invalid for what the file
+  has no way to say.
+*/
+fn encode(value: Json) -> String! {
+  encode_with(value, WriteOptions())
+}
+
+fn encode_with(value: Json, o: WriteOptions) -> String! {
+  write_with(jsonvalue.parse(value)?, o)
+}
+
+// JSON text as the text of a file.
+fn from_json(text: String) -> String! {
+  write_with(jsonvalue.parse(text)?, WriteOptions())
+}
+
+// A `jsonvalue.Value` as the text of a file.
+fn write(v: jsonvalue.Value) -> String! {
+  write_with(v, WriteOptions())
+}
+
+fn write_with(v: jsonvalue.Value, o: WriteOptions) -> String! {
+  write.write(v, o)
+}
+
+// ================================================================ a file open for changes
+
+// Opens a text to read it by names, or to change parts of it. An empty one starts a
+// new file.
+fn open(text: String) -> Document! {
+  open_with(text, Options())
+}
+
+fn open_with(text: String, o: Options) -> Document! {
+  document.open(text, o, WriteOptions(rules: o))
+}
+
+// ================================================================ bytes
+
+/*
+  A file's bytes as text: UTF-8, or the UTF-16 that Windows gives to some .ini, which
+  starts with a mark. Invalid for others, with the place of the byte that's wrong.
+
+    let s: Settings = ini.read(ini.text_of(fs.read_bytes("app.ini")))
+*/
+fn text_of(data: Bytes) -> String! {
+  texts.text_of(data)
+}
+
+// The bytes of a file in ISO-8859-1, which .properties are for Java up to 8, and
+// old files of Windows nearly are. No byte is wrong there.
+fn text_of_latin1(data: Bytes) -> String {
+  texts.text_of_latin1(data)
+}

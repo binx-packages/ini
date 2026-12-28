@@ -1,0 +1,292 @@
+/*
+  edit_test: changes that leave the rest of a file as it was.
+*/
+
+import helping.{assert_fails, one_of, parsed, random}
+import ini
+import json
+import jsonvalue
+
+let FILE = "; about\nname = app   ; the name\n\n[server] ; main\n  host = \"a;b\"  # beside\n  ; the port\n  port : 80\n  port : 81\n  empty =\n\n; keys\n[server.tls]\ncert='a'\n"
+
+private fn text(d: ini.Document!) -> String {
+  match d {
+    ok(doc) -> doc.text()
+    err(e) -> "FAIL {e.message}"
+  }
+}
+
+private fn open(text: String) -> ini.Document {
+  ini.open(text) catch e { panic(e.message) }
+}
+
+fn test_sets() {
+  let doc = open(FILE)
+  assert_eq(text(doc.set("name", "new")), FILE.replace("name = app ", "name = new "))
+  assert_eq(text(doc.set("name", " a ; b ")), FILE.replace("name = app ", "name = \" a ; b \" "))
+  assert_eq(text(doc.set("name", "")), FILE.replace("name = app ", "name =  "))
+  let server = doc.section("server")
+  assert_eq(text(server.set("host", 5)), FILE.replace("\"a;b\"", "5"))
+  assert_eq(text(server.set("host", "it's \"x\"")), FILE.replace("\"a;b\"", "it's \"x\""))
+  assert_eq(text(server.set("port", 90)), FILE.replace(": 81", ": 90"))
+  assert_eq(text(server.set("empty", true)), FILE.replace("empty =", "empty = true"))
+  assert_eq(text(doc.section("server.tls").set("cert", "b c")), FILE.replace("'a'", "b c"))
+
+  // New ones, in the manner of the others.
+  assert_eq(text(server.set("new", 1.5)), FILE.replace("  empty =\n", "  empty =\n  new = 1.5\n"))
+  assert_eq(text(doc.section("server.tls").set("key", "k")), FILE + "key=k\n")
+  assert_eq(text(doc.set("city", "Montréal")), FILE.replace("; the name\n", "; the name\ncity = Montréal\n"))
+  assert_eq(text(doc.section("log").set("dir", "/x")), FILE + "\n[log]\ndir = /x\n")
+  assert_eq(text(open("").set("a", 1)), "a = 1\n")
+  assert_eq(text(open("; x\n[a]").set("a", 1)), "a = 1\n\n; x\n[a]")
+  assert_eq(text(open("[a]\nb = 1").section("a").set("c", 2)), "[a]\nb = 1\nc = 2\n")
+  assert_eq(text(open("a = 1\r\nb = 2\r\n").set("c", 3)), "a = 1\r\nb = 2\r\nc = 3\r\n")
+  assert_eq(text(open("a = 1\r\nb = 2\r\n").set("a", 3)), "a = 3\r\nb = 2\r\n")
+  assert_eq(text(open("a = `x\ny`\nb = \"\"\"z\"\"\"").set("a", 1)), "a = 1\nb = \"\"\"z\"\"\"")
+  assert_eq(text(open("b = \"\"\"z\ny\"\"\" ; c").set("b", "p\nq")), "b = \"\"\"p\nq\"\"\" ; c")
+  assert_eq(text(open("\"a b\" = 1").set("a b", 2)), "\"a b\" = 2")
+  // Signs under each other stay so.
+  let padded = open("[a]\n  port   = 1\n  host   = x\n").section("a")
+  assert_eq(text(padded.set("ssl", true)), "[a]\n  port   = 1\n  host   = x\n  ssl    = true\n")
+  assert_eq(text(padded.set("longer_one", 2)), "[a]\n  port   = 1\n  host   = x\n  longer_one = 2\n")
+  // The comment stays apart, also from a value that was empty.
+  assert_eq(text(open("a =  ; c").set("a", "C:\\new\\")), "a =  C:\\new\\  ; c")
+  // A key with quotes shows how the next one is written.
+  assert_eq(text(open("\"a b\"=1").set("c", 2)), "\"a b\"=1\nc=2\n")
+  // Where a space was enough before.
+  let java = ini.open_with("a\\ b c\n", ini.options(ini.Properties)) catch e { panic(e.message) }
+  assert_eq(text(java.set("a b", "=x")), "a\\ b = =x\n")
+  assert_eq(text(open("a = 1").set("list", ["x", "y z"])), "a = 1\nlist = x, y z\n")
+}
+
+fn test_a_value_stays_a_value() {
+  // Nothing that's put in can bring lines, keys or comments of its own.
+  let evil = ["x\nadmin = true", "x\r\n[admin]", "x ; y", "; x", "\"", "\"x", "'", "x\\", "\"\"\"", "`", " x", "x ", "\n", "[x]", "= 5", "\"x\" ; y", "a\"\"\"b\n`c`"]
+  for d in [ini.Usual, ini.Php, ini.PhpRaw, ini.PhpTyped, ini.Python, ini.Git, ini.Properties] {
+    var refused = 0
+    for value in evil {
+      let doc = ini.open_with(d == ini.Properties ? "a = 1\nb = 2\n" : "[s]\na = 1\nb = 2\n", ini.options(d)) catch e { panic(e.message) }
+      let section = doc.section(d == ini.Properties ? "" : "s")
+      match section.set("a", value) {
+        ok(new) -> {
+          let now = new.section(section.name)
+          assert_eq(now.get("a") ?? "none", value)
+          assert_eq("{now.keys().join(" ")} {now.get("b") ?? ""} {new.sections().len()}", "a b 2 {doc.sections().len()}")
+        }
+        err(e) -> {
+          assert(e.message.contains("can't be written in a file of `{d.text()}`"), e.message)
+          refused++
+        }
+      }
+    }
+    assert(refused <= (d == ini.PhpRaw ? 8 : d == ini.Python ? 5 : d == ini.Usual ? 1 : 0), "{d.text()}: {refused}")
+  }
+}
+
+fn test_names_that_cannot_be() {
+  let doc = open(FILE)
+  assert_fails(doc.set("a\nb", 1), "can't be a key in a file of `ini`")
+  assert_fails(doc.set("", 1), "can't be a key")
+  assert_fails(doc.section("a]b\nc").set("x", 1), "can't be the name of a section")
+  assert_fails(doc.add_section("a]"), "can't be the name")
+  let git = ini.open_with("[a]\n", ini.options(ini.Git)) catch e { panic(e.message) }
+  assert_fails(git.section("a").set("max_size", 1), "`max_size` can't be a key in a file of `git`")
+  assert_eq(text(git.section("a.\"b\\").set("size", " x")), "[a]\n\n[a \"\\\"b\\\\\"]\nsize = \" x\"\n")
+  assert_fails(doc.set("name", none_of()), "can be a text, a number, true, false or a list, and this is null")
+  assert_fails(doc.set("name", {"a": 1}), "this is object")
+  assert_fails(doc.add("name", [1]), "can be a text, a number, true or false here, and this is array")
+  // Where it would be lost.
+  let python = ini.open_with("[a]\n", ini.options(ini.Python)) catch e { panic(e.message) }
+  assert_fails(python.set("x", 1), "can't write `x`: the file would be wrong. line 1, column 1: the key `x` is in no section")
+  let notes = ini.open_with("[notes]\nx\n", ini.Options(text_sections: ["notes"])) catch e { panic(e.message) }
+  assert_fails(notes.section("notes").set("x", 1), "can't write `x`: the file would say something else")
+  assert_fails(doc.set("list", ["a,b"]), "can't be on one line with `,` between its items")
+}
+
+private fn none_of() -> Int? {
+  none
+}
+
+fn test_lists() {
+  var o = ini.Options(twice: ini.AllCount)
+  let doc = ini.open_with("a = 1\nb = 2\na = 3\nc = 4\n", o) catch e { panic(e.message) }
+  assert_eq(text(doc.add("a", 5)), "a = 1\nb = 2\na = 3\na = 5\nc = 4\n")
+  assert_eq(text(doc.add("d", 5)), "a = 1\nb = 2\na = 3\nc = 4\nd = 5\n")
+  assert_eq(text(doc.set("a", ["x", "y,z"])), "b = 2\nc = 4\na = x\na = y,z\n")
+  assert_eq(text(doc.section("new").set("a", [1, 2])), "a = 1\nb = 2\na = 3\nc = 4\n\n[new]\na = 1\na = 2\n")
+  let php = ini.open_with("a[] = 1\na[] = 2\nb = 1\n", ini.options(ini.Php)) catch e { panic(e.message) }
+  assert_eq(text(php.set("a", ["x"])), "b = 1\na[] = \"x\"\n")
+  assert_eq(text(php.set("b", "on")), "a[] = 1\na[] = 2\nb = \"on\"\n")
+  assert_eq(text(php.set("c", 5)), "a[] = 1\na[] = 2\nb = 1\nc = 5\n")
+  assert_eq(text(php.section("s \"x\"").set("c", 5)), "a[] = 1\na[] = 2\nb = 1\n\n[\"s \\\"x\\\"\"]\nc = 5\n")
+}
+
+fn test_removes_and_renames() {
+  let doc = open(FILE)
+  assert_eq(text(doc.section("server").remove("port")), FILE.replace("  ; the port\n  port : 80\n  port : 81\n", ""))
+  assert_eq(text(doc.remove("name")), "\n" + FILE.slice(FILE.find("[server]") ?? 0, FILE.len()))
+  assert_eq(text(doc.remove("nope")), FILE)
+  assert_eq(text(doc.section("nope").remove("x")), FILE)
+  assert_eq(text(doc.section("server").rename("port", "a port")), FILE.replace("port :", "a port :"))
+  assert_eq(text(open("\"a b\" = 1\n'c' = 2").rename("a b", "d")), "d = 1\n'c' = 2")
+  assert_eq(text(open("a = 1\n").rename("a", "b = c")), "\"b = c\" = 1\n")
+  assert_fails(doc.section("server").rename("port", "host"), "there is a key `host` already")
+  assert_eq(text(doc.rename("x", "y")), "FAIL there is no key `x` in the file, before its sections")
+  assert_eq(text(doc.section("server").rename("x", "y")), "FAIL there is no key `x` in the section `server`")
+
+  // On the line of its section, as Git allows.
+  let git = ini.open_with("[a] b = 1 ; c\n\tc = 2\n", ini.options(ini.Git)) catch e { panic(e.message) }
+  assert_eq(text(git.section("a").set("b", 5)), "[a] b = 5 ; c\n\tc = 2\n")
+  assert_eq(text(git.section("a").set("d", 5)), "[a] b = 1 ; c\n\tc = 2\nd = 5\n")
+  assert_eq(text(git.section("a").remove("b")), "[a]\n\tc = 2\n")
+  assert_eq(text(git.section("a").rename("b", "z")), "[a] z = 1 ; c\n\tc = 2\n")
+}
+
+fn test_sections() {
+  let doc = open(FILE)
+  assert_eq(text(doc.section("server").remove_all()), "; about\nname = app   ; the name\n\n")
+  assert_eq(text(doc.section("server.tls").remove_all()), FILE.slice(0, FILE.find("; keys") ?? 0))
+  assert_eq(text(doc.section("nope").remove_all()), FILE)
+  assert_eq(text(doc.section("server").rename_to("main")), FILE.replace("[server", "[main"))
+  assert_eq(text(doc.section("x").rename_to("main")), "FAIL there is no section `x`")
+  assert_fails(doc.section("server").rename_to("server.tls"), "there is a section `server.tls` already")
+  assert_eq(text(doc.add_section("log")), FILE + "\n[log]\n")
+  assert_eq(text(doc.add_section("server")), FILE)
+  assert_eq(text(open("").add_section("log")), "[log]\n")
+  let quoted = ini.open_with("[a \"x]\"] ; c\nb = 1", ini.options(ini.Git)) catch e { panic(e.message) }
+  assert_eq(quoted.section("a.x]").comment(), "c")
+  let git = ini.open_with("[a \"x\"] b = 1\n[a \"x\"]\nc=1", ini.options(ini.Git)) catch e { panic(e.message) }
+  assert_eq(text(git.section("a.x").rename_to("a.y z")), "[a \"y z\"] b = 1\n[a \"y z\"]\nc=1")
+}
+
+fn test_comments() {
+  let doc = open(FILE)
+  let server = doc.section("server")
+  assert_eq(text(server.set_comment("host", "new\none")), FILE.replace("  # beside", "  ; new one"))
+  assert_eq(text(server.set_comment("host", "")), FILE.replace("  # beside", ""))
+  assert_eq(text(doc.set_comment("name", "x")), FILE.replace("   ; the name", "  ; x"))
+  assert_eq(text(server.set_comment_above("host", "a\n\nb")), FILE.replace("  host", "  ; a\n  ;\n  ; b\n  host"))
+  assert_eq(text(server.set_comment_above("port", "other")).contains("  port : 80\n  ; other\n  port : 81"), true)
+  assert_eq(text(doc.set_comment_above("name", "")), FILE.replace("; about\n", ""))
+  assert_eq(text(server.set_own_comment("the server")), FILE.replace("[server] ", "; the server\n[server] "))
+  assert_eq(text(doc.section("nope").set_own_comment("x")), "FAIL there is no section `nope`")
+  assert_eq(text(doc.set_comment("nope", "x")).contains("there is no key"), true)
+  assert_eq(text(doc.set_comment_above("nope", "x")).contains("there is no key"), true)
+  assert_eq(text(open("a = 1\r\nb = 2\r\n").set_comment("a", "x")), "a = 1  ; x\r\nb = 2\r\n")
+  let java = ini.open_with("a = 1", ini.options(ini.Properties)) catch e { panic(e.message) }
+  assert_fails(java.set_comment("a", "x"), "a file of `properties` has no comments after a value")
+  assert_eq(text(java.set_comment_above("a", "x")), "# x\na = 1")
+  assert_eq(text(java.set_comment("a", "")), "a = 1")
+  assert_fails(ini.open_with("§ x\na = 1\n", ini.Options(comments: "§")), "can only have signs of ASCII")
+}
+
+fn test_one_of_several() -> ! {
+  let text_ = "; one\n[peer]\na = 1 ; x\n\n; two\n[peer] ; b\na = 2\nc = $\{a}\n\n; end\n[z]\n"
+  let peers = ini.open_with(text_, ini.Options(inside: ini.Dollar))?.sections_called("peer")
+  let second = peers[1]
+  assert_eq(text(second.set("a", 5)), text_.replace("a = 2", "a = 5"))
+  assert_eq(text(peers[0].set("n", "x")), text_.replace("; x\n", "; x\nn = x\n"))
+  assert_eq(text(second.add("a", 5)), text_.replace("$\{a}\n", "$\{a}\na = 5\n"))
+  assert_eq(text(second.remove("c")), text_.replace("c = $\{a}\n", ""))
+  assert_eq(text(peers[0].rename("a", "b")), text_.replace("a = 1", "b = 1"))
+  assert_eq(text(peers[0].set_comment("a", "")), text_.replace(" ; x", ""))
+  assert_eq(text(second.set_comment_above("a", "why")), text_.replace("a = 2", "; why\na = 2"))
+  assert_eq(text(second.set_own_comment("2")), text_.replace("; two", "; 2"))
+  assert_eq(text(second.rename_to("other")), text_.replace("[peer] ; b", "[other] ; b"))
+  assert_eq(text(second.remove_all()), "; one\n[peer]\na = 1 ; x\n\n; end\n[z]\n")
+  assert_eq(text(second.set("nope", "$\{gone}")), "FAIL can't change one of the sections called `peer`: the file would be wrong. line 9, column 8: `gone` stands for nothing: it isn't a key here, nor one of `names`")
+  assert_fails(second.set("a", [["x"]]), "can't be on one line")
+}
+
+fn test_merges() {
+  let doc = open(FILE)
+  let new = parsed('{"name":null,"city":"Laval","server":{"port":1,"tls":{"cert":"b"},"log":{"on":true}}}')
+  assert_eq(text(doc.merge_value(new)), "city = Laval\n\n" + FILE.slice(FILE.find("[server]") ?? 0, FILE.len()).replace(": 81", ": 1").replace("'a'", "b") + "\n[server.log]\non = true\n")
+  assert_fails(doc.merge([1]), "only a value with fields can go over a file, and this is array")
+  let php = ini.open_with("", ini.options(ini.Php)) catch e { panic(e.message) }
+  assert_eq(text(php.merge_value(parsed('{"a":{"b":1}}'))), "[a]\nb = 1\n")
+  assert_fails(php.merge_value(parsed('{"a":{"b":{"c":1}}}')), "`a.b` has fields of its own, and sections have no others inside them here")
+}
+
+fn test_style() {
+  let doc = open("").with_style(ini.WriteOptions(spaces: false, quote_all: true, indent: 2, blank_lines: false))
+  assert_eq(text(doc.set("a", "x")), "a=\"x\"\n")
+  assert_eq(text(doc.merge_value(parsed('{"a":1,"b":{"c":"d"}}'))), "a=\"1\"\n[b]\n  c=\"d\"\n")
+  assert_eq(text(open("a=1").with_style(ini.WriteOptions(spaces: false)).set("a", "y z")), "a=y z")
+}
+
+// ================================================================ any changes in any order
+
+// Every key with its value, by "section|key".
+private fn facts(doc: ini.Document) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  for key in doc.keys() {
+    out["|{key}"] = doc.get(key) ?? "none"
+  }
+  for section in doc.sections() {
+    for key in section.keys() {
+      out["{section.name}|{key}"] = section.get(key) ?? "none"
+    }
+  }
+  out
+}
+
+fn test_random_changes() {
+  let keys = ["a", "b", "key", "a b", "é"]
+  let values = ["", "x", "a b", " x ", "a;b", "a ; b", "\"q\"", "it's", "l1\nl2", "C:\\new\\", "#", "[s]", "é", "a=b"]
+  let usual = ["", "; c\na = 1 ; x\n[one]\n  b = 2\n; y\nkey : 1\nkey = 3\n\n[two]\n; end", "[one]\r\na = 1\r\n"]
+  let starts = {
+    "ini": usual,
+    "python": ["", "# c\na = 1\n  more\n[one]\nb: 2\n\n# y\nkey : 1\n[two]\n"],
+    "properties": ["", "# c\na 1\nb : 2\\\n   3\n!x\nkey"],
+    "php-typed": ["", "; c\na = on ; x\n[one]\n  b = \"2\"\nkey = 1\n\n['two']\n"],
+    "git": ["[one]\n\ta = \"1\" ; x\n[one \"x\"] b = 5\n[two]\n\tkey\n"],
+  }
+  for d in [ini.Usual, ini.Python, ini.Properties, ini.PhpTyped, ini.Git] {
+    let sections = d == ini.Properties ? [""] : d == ini.Git ? ["one", "two", "one.x", "one.y"] : ["", "one", "two", "one.x"]
+    var o = ini.options(d)
+    o.needs_section = false
+    o.twice = ini.LastCounts
+    for _ in 0..80 {
+      var doc = ini.open_with(one_of(starts[d.text()] ?? []), o) catch e { panic(e.message) }
+      for _ in 0..12 {
+        let name = one_of(sections)
+        let key = one_of(d == ini.Git ? ["a", "b", "key", "a-b"] : keys)
+        let value = one_of(values)
+        let section = doc.section(name)
+        let has = section.has(key)
+        var want = facts(doc)
+        let what = random(7)
+        let new: ini.Document! = match what {
+          0 -> section.remove(key)
+          1 -> has ? section.set_comment_above(key, value) : doc
+          2 -> has and (d == ini.Usual or (d == ini.Git and section.key(key).source().contains("="))) ? section.set_comment(key, value) : doc
+          3 -> name == "two" ? section.remove_all() : doc
+          _ -> section.set(key, value)
+        }
+        if what == 0 {
+          want.remove("{name}|{key}")
+        } else if what == 3 and name == "two" {
+          for path in want.keys() {
+            if path.starts_with("two|") {
+              want.remove(path)
+            }
+          }
+        } else if what > 3 {
+          want["{name}|{key}"] = value
+        }
+        match new {
+          ok(changed) -> {
+            let got = facts(changed)
+            assert(jsonvalue.from(got).equals(jsonvalue.from(want)), "{d.text()} {what} {name}|{key} {json.encode(value)}\n{doc.text()}\n----\n{changed.text()}\n{json.encode(want)}\n{json.encode(got)}")
+            // And the text says the same when it's opened again.
+            let again = ini.open_with(changed.text(), o) catch e { panic("{e.message}\n{changed.text()}") }
+            assert_eq(json.encode(facts(again)), json.encode(got))
+            doc = changed
+          }
+          err(e) -> assert(what > 3 and e.message.contains("can't be"), "{d.text()} {what} {e.message}\n{doc.text()}\n{name}|{key} {value}")
+        }
+      }
+    }
+  }
+}

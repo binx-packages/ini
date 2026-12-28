@@ -1,0 +1,301 @@
+/*
+  tree: the sections of a file, those inside others too, with the keys that each
+  of them has, and what a value can be.
+*/
+
+import reading.file.{File, family, short}
+import reading.marks.{failure}
+import reading.options
+
+let OBJECT = 1
+let VALUE = 2
+
+/*
+  - keys       the name of each node as the JSON has it
+  - kinds      OBJECT or VALUE
+  - items      for a value, its items in the file; for a section, where it starts
+  - sections   for a section, its number in the file, or -1 when it's only around
+               another one
+  - children   what's in each section
+*/
+type Tree {
+  file: File
+  keys: List[String] = [""]
+  kinds: List[Int] = [1]
+  items: List[List[Int]] = [[]]
+  sections: List[Int] = [0]
+  children: List[List[Int]] = [[]]
+
+  // A new node, the last one, inside another.
+  var fn add(self, around: Int, name: String, kind: Int, section: Int) {
+    self.children[around].push(self.keys.len())
+    self.keys.push(name)
+    self.kinds.push(kind)
+    self.items.push([])
+    self.sections.push(section)
+    self.children.push([])
+  }
+}
+
+// The name of a field for a key of the file.
+fn field(name: String, o: options.Options) -> String {
+  renamed(o.any_case_keys ? name.lower() : name, o)
+}
+
+private fn section_field(name: String, o: options.Options) -> String {
+  renamed(o.any_case_sections ? name.lower() : name, o)
+}
+
+private fn renamed(id: String, o: options.Options) -> String {
+  let other = o.rename[id] ?? id
+  o.dashes ? other.replace("-", "_") : other
+}
+
+// How a section's name goes into the ones around it.
+fn steps(name: String, o: options.Options) -> List[String] {
+  if o.child == "" or name == "" {
+    return [name]
+  }
+  if o.dialect == options.Git {
+    let dot = name.find(".") ?? -1
+    return dot < 0 ? [name] : [name.slice(0, dot), name.slice(dot + 1, name.len())]
+  }
+  name.split(o.child)
+}
+
+// ================================================================ making it
+
+// `nested`: the key `server.port` of a file for Java is `port` in `server`.
+fn of(f: File, nested: Bool) -> Tree! {
+  let o = f.options
+  let php = options.is_php(o)
+  if nested and o.dialect == options.Properties and o.child != "" {
+    return of_paths(f)
+  }
+  var t = Tree(f)
+  var known: Map[String, Int] = {}
+  var room = o.max_inside
+  let shared = o.shared_section == "" ? -1 : f.numbered(o.shared_section)
+
+  // The sections, with those they're in.
+  var node_of = List.filled(f.names.len(), -1)
+  node_of[0] = 0
+  for number in 1..f.names.len() {
+    if f.numbered(f.names[number]) != number {
+      continue
+    }
+    var node = 0
+    var path = ""
+    for step in steps(f.names[number], o) {
+      let name = section_field(step, o)
+      path += "{name}\n"
+      match known[path] {
+        some(n) -> node = n
+        none -> {
+          let n = t.keys.len()
+          known[path] = n
+          t.add(node, name, OBJECT, -1)
+          node = n
+        }
+      }
+    }
+    t.sections[node] = number
+    t.items[node] = f.places[number]
+    node_of[number] = node
+  }
+
+  // Their keys: first those of the file, then those they have from others.
+  for number in 0..f.names.len() {
+    let node = node_of[number]
+    if node < 0 {
+      continue
+    }
+    var mine: Map[String, Int] = {}
+    for child in t.children[node] {
+      mine[t.keys[child]] = child
+    }
+    for from in o.inherits or shared >= 0 ? f.around(number) : [number] {
+      if from == number or number > 0 {
+        for i in f.keys[from] {
+          let raw = f.found.names[i]
+          let name = field(php ? family(raw) : raw, o)
+          let before = mine[name] ?? -1
+          if from != number {
+            room -= name.len() + 16
+            if room < 0 {
+              failure(f.text, f.mark(i, 1), "the keys that sections have from others are more than `max_inside` allows")?
+            }
+          }
+          if before >= 0 {
+            if t.kinds[before] == VALUE and from == f.section[t.items[before][0]] {
+              let list = php and raw.ends_with("]") and f.found.names[t.items[before][0]].ends_with("]")
+              if list or (not php and o.twice == options.AllCount) {
+                t.items[before].push(i)
+              } else if o.twice != options.FirstCounts {
+                t.items[before] = [i]
+              }
+            } else if t.kinds[before] == OBJECT and from == number and not php {
+              failure(f.text, f.mark(i, 3), "`{short(raw)}` is a value here, and there is a section with this name")?
+            }
+            continue
+          }
+          let n = t.keys.len()
+          mine[name] = n
+          t.add(node, name, VALUE, number)
+          t.items[n].push(i)
+        }
+      }
+    }
+  }
+
+  // A section's own keys come before the sections inside it.
+  for n in 0..t.children.len() {
+    let all = t.children[n]
+    if all.len() > 1 and t.kinds[all[0]] == OBJECT and t.kinds[all[all.len() - 1]] == VALUE {
+      var values: List[Int] = []
+      var objects: List[Int] = []
+      for child in all {
+        if t.kinds[child] == VALUE {
+          values.push(child)
+        } else {
+          objects.push(child)
+        }
+      }
+      for child in objects {
+        values.push(child)
+      }
+      t.children[n] = values
+    }
+  }
+  t
+}
+
+/*
+  The keys of a file for Java by the parts of their names. `a = 1` beside `a.b = 2`
+  can't be both a value and an object there: it's the value "" of the object.
+*/
+private fn of_paths(f: File) -> Tree! {
+  let o = f.options
+  var t = Tree(f)
+  var known: Map[String, Int] = {}
+  for i in f.keys[0] {
+    let parts = f.found.names[i].split(o.child)
+    if parts.len() > o.max_depth {
+      failure(f.text, f.mark(i, 3), "`{short(f.found.names[i])}` has too many parts: `max_depth` allows {o.max_depth}")?
+    }
+    var node = 0
+    var path = ""
+    for k in 0..parts.len() {
+      let name = field(parts[k], o)
+      let last = k == parts.len() - 1
+      path += "{name}\n"
+      var there = known[path] ?? -1
+      if there < 0 {
+        there = t.keys.len()
+        t.add(node, name, last ? VALUE : OBJECT, 0)
+        known[path] = there
+      } else if not last and t.kinds[there] == VALUE {
+        // A value that has others below it after all.
+        let items = t.items[there]
+        t.kinds[there] = OBJECT
+        t.items[there] = []
+        let own = t.keys.len()
+        t.add(there, "", VALUE, 0)
+        t.items[own] = items
+        known[path + "\n"] = own
+      } else if last and t.kinds[there] == OBJECT {
+        var own = known[path + "\n"] ?? -1
+        if own < 0 {
+          own = t.keys.len()
+          t.add(there, "", VALUE, 0)
+          known[path + "\n"] = own
+        }
+        there = own
+      }
+      node = there
+    }
+    if o.twice == options.AllCount or t.items[node].len() == 0 {
+      t.items[node].push(i)
+    } else if o.twice != options.FirstCounts {
+      t.items[node] = [i]
+    }
+  }
+  t
+}
+
+// ================================================================ what a text can be
+
+// The JSON of a number, `none` for a text that isn't one: 007 is 7, +5 is 5, 0x1F
+// is 31, and 8k is 8192 for Git.
+fn number_of(text: String, o: options.Options) -> String? {
+  let bare = text.trim()
+  let negative = bare.starts_with("-")
+  let digits = bare.slice(negative or bare.starts_with("+") ? 1 : 0, bare.len())
+  let sign = negative ? "-" : ""
+  if digits.len() == 0 or digits.len() > 400 or digits.starts_with("-") or digits.starts_with("+") {
+    return none
+  }
+  if digits.len() > 2 and digits.len() < 18 and digits.lower().starts_with("0x") {
+    var n = 0
+    for i in 2..digits.len() {
+      let digit = "0123456789abcdef".find(digits.lower().slice(i, i + 1)) ?? -1
+      if digit < 0 {
+        return none
+      }
+      n = n * 16 + digit
+    }
+    return "{sign}{n}"
+  }
+  if o.dialect == options.Git and "kmg".contains(digits.slice(digits.len() - 1, digits.len()).lower()) {
+    let n = digits.slice(0, digits.len() - 1).to_int() ?? -1
+    let power = ("kmg".find(digits.slice(digits.len() - 1, digits.len()).lower()) ?? 0) * 10 + 10
+    return n < 0 or n > 0x7FFF_FFFF ? none : "{sign}{n << power}"
+  }
+
+  // Digits, then a point with others, then an `e` with its own.
+  let whole = past_digits(digits, 0)
+  var i = whole
+  if i < digits.len() and digits.byte(i) == 46 {
+    i = past_digits(digits, i + 1)
+    if i == whole + 1 and (whole == 0 or i < digits.len()) {
+      return none
+    }
+  } else if whole == 0 {
+    return none
+  }
+  if i < digits.len() and digits.byte(i) | 32 == 101 {
+    let signed = i + 1 < digits.len() and (digits.byte(i + 1) == 45 or digits.byte(i + 1) == 43)
+    let from = i + (signed ? 2 : 1)
+    i = past_digits(digits, from)
+    if i == from {
+      return none
+    }
+  }
+  if i < digits.len() {
+    return none
+  }
+  var start = 0
+  while start < whole - 1 and digits.byte(start) == 48 {
+    start++
+  }
+  "{sign}{whole == 0 ? "0" : ""}{digits.slice(start, digits.len())}{digits.ends_with(".") ? "0" : ""}"
+}
+
+private fn past_digits(text: String, from: Int) -> Int {
+  var i = from
+  while i < text.len() and text.byte(i) >= 48 and text.byte(i) <= 57 {
+    i++
+  }
+  i
+}
+
+// yes, true, on and 1, or no, false, off and 0. "" is false for PHP and for Git,
+// which write it so.
+fn bool_of(text: String, o: options.Options) -> Bool? {
+  match text.len() > 5 ? "?" : text.lower() {
+    "true", "yes", "on", "1" -> true
+    "false", "no", "off", "0" -> false
+    "" -> options.is_php(o) or o.dialect == options.Git ? false : none
+    _ -> none
+  }
+}

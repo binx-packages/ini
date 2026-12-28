@@ -1,0 +1,181 @@
+/*
+  inside: values that stand for others, `%(name)s` as Python has them, or
+  $\{name} and $\{section:name}. A name is looked for in the section that asks, in
+  those around it, before the first section, and in `names`.
+
+  All of them are worked out once, when the file is read, so that a value that
+  can't be is a failure with its line. Each text is made one time, and all of them
+  together have a limit: a small file can't become a big one.
+*/
+
+import reading.file.{File, short}
+import reading.marks.{TOO_LONG, failure, problem}
+import reading.options
+
+type Work {
+  file: File
+  percent: Bool
+  // How many bytes are left.
+  room: Int
+  done: Map[Int, String] = {}
+  // The values that are being made: one that comes again stands for itself.
+  open: List[Int] = []
+  // The text that was made last, or what's wrong, and where.
+  value: String = ""
+  wrong: String = ""
+  wrong_at: Int = 0
+
+  var fn fail(self, at: Int, what: String) {
+    if self.wrong == "" {
+      self.wrong = what
+      self.wrong_at = at
+    }
+  }
+
+  // The value of item `i`, for a section.
+  var fn make(self, section: Int, i: Int) {
+    let f = self.file
+    let id = section * f.count() + i
+    let raw = f.found.values[i]
+    let sign = self.percent ? "%" : "$"
+    self.value = self.done[id] ?? raw
+    if not raw.contains(sign) or self.done.has(id) {
+      return
+    }
+    let at = f.mark(i, 5)
+    for n in 0..self.open.len() {
+      if self.open[n] == id {
+        var names: List[String] = []
+        for k in n..self.open.len() {
+          names.push(short(f.found.names[self.open[k] % f.count()]))
+        }
+        self.fail(at, "this value stands for itself: {names.join(" -> ")} -> {names[0]}")
+        return
+      }
+    }
+    if self.open.len() >= f.options.max_depth {
+      self.fail(at, "too many values stand for others one inside the other: `max_depth` allows {f.options.max_depth}")
+      return
+    }
+
+    self.open.push(id)
+    let parts = raw.split(sign)
+    var out = [parts[0]]
+    var length = raw.len()
+    var k = 1
+    while k < parts.len() {
+      let part = parts[k]
+      if part == "" and k + 1 < parts.len() {
+        // The sign twice is the sign.
+        out.push(sign + parts[k + 1])
+        k += 2
+        continue
+      }
+      let close = part.find(self.percent ? ")s" : "}") ?? -1
+      if close < 0 or not part.starts_with(self.percent ? "(" : "\{") {
+        if self.percent {
+          self.fail(at, "a `%` here has to be `%(name)s`, or `%%` for the sign itself")
+          return
+        }
+        out.push(sign + part)
+        k++
+        continue
+      }
+      self.named(section, part.slice(1, close), at)
+      if self.wrong != "" {
+        return
+      }
+      length += self.value.len()
+      out.push(self.value)
+      out.push(part.slice(close + (self.percent ? 2 : 1), part.len()))
+      k++
+    }
+    self.room -= length
+    if self.room < 0 {
+      self.fail(at, problem(TOO_LONG))
+      return
+    }
+    self.value = out.join("")
+    self.open.truncate(self.open.len() - 1)
+    self.done[id] = self.value
+  }
+
+  private var fn named(self, section: Int, name: String, at: Int) {
+    let f = self.file
+    let own = f.look(section, name)
+    if own.len() > 0 {
+      self.make(section, own[own.len() - 1])
+      return
+    }
+    match name.find(":") {
+      some(cut) -> {
+        let there = f.numbered(name.slice(0, cut))
+        let items = f.look(there, name.slice(cut + 1, name.len()))
+        if items.len() > 0 {
+          self.make(there, items[items.len() - 1])
+          return
+        }
+      }
+      none -> {}
+    }
+    let first = section > 0 ? f.look(0, name) : []
+    if first.len() > 0 {
+      self.make(0, first[first.len() - 1])
+      return
+    }
+    match f.options.names[name] {
+      some(value) -> self.value = value
+      none -> self.fail(at, "`{short(name)}` stands for nothing: it isn't a key here, nor one of `names`")
+    }
+  }
+}
+
+// The same file with these values made.
+fn resolved(f: File) -> File! {
+  if f.options.inside == options.Nothing or options.is_php(f.options) {
+    return f
+  }
+  var work = Work(f, f.options.inside == options.Percent, f.options.max_inside)
+  let shared = f.options.shared_section == "" ? -1 : f.numbered(f.options.shared_section)
+  var all: List[Int] = []
+  for i in 0..f.count() {
+    if f.section[i] == shared and not f.is_section(i) {
+      all.push(i)
+    } else if work.wrong == "" and not f.is_section(i) {
+      work.make(f.section[i], i)
+    }
+  }
+
+  // Those of the shared section, as each of the others has them.
+  for section in 0..f.names.len() {
+    let asks = section != shared and (section > 0 or not f.options.needs_section)
+    for i in asks ? all : [] {
+      if work.wrong != "" {
+        break
+      }
+      work.room -= 1
+      if f.items(section, f.found.names[i]).len() == 0 {
+        work.make(section, i)
+      }
+      if work.room < 0 {
+        work.fail(f.mark(i, 5), problem(TOO_LONG))
+      }
+    }
+  }
+  if work.wrong != "" {
+    failure(f.text, work.wrong_at, work.wrong)?
+  }
+
+  // And as the shared section itself has them. One that needs what only the others
+  // have stays there as it's written.
+  for i in all {
+    if work.room > 0 {
+      work.make(shared, i)
+      work.wrong = ""
+      work.open = []
+    }
+  }
+  var out = f
+  out.inside = work.done
+  out
+}

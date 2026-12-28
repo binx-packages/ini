@@ -1,0 +1,523 @@
+/*
+  document: a file open for reading by names, and for changes. The door of the
+  package gives it: `ini.open(text)`.
+*/
+
+import document.key.{Key, key_of}
+import jsonvalue
+import reading.file.{File, short}
+import reading.fill
+import reading.inside
+import reading.marks.{line_of}
+import reading.options.{Options}
+import reading.shape
+import reading.tree
+import writing.edit
+import writing.pieces.{Value, value_of}
+import writing.write.{WriteOptions}
+
+// ================================================================ a file
+
+/*
+  A file open for changes. Each function that changes something gives a changed
+  copy, in which everything else is byte for byte what it was: comments, blank
+  lines, quotes and order.
+
+    let doc = ini.open(text)?.section("server").set("port", 8080)?
+
+  The functions with a key are about those before the first section, which are all
+  there are in .properties. For the others there is `section(name)`.
+*/
+type Document {
+  private file: File
+  // How new parts are written.
+  private style: WriteOptions
+
+  // The text, with the changes.
+  fn text(self) -> String {
+    self.file.text
+  }
+
+  // How new parts are written from here on.
+  fn with_style(self, style: WriteOptions) -> Document {
+    Document(self.file, style)
+  }
+
+  // ---- reading
+
+  // The section with this name, which may not exist. "" is what stands before the
+  // first one.
+  fn section(self, name: String) -> Section {
+    Section(self.file, self.style, name, self.file.numbered(name))
+  }
+
+  // All the sections, in the order of the file, each once.
+  fn sections(self) -> List[Section] {
+    var out: List[Section] = []
+    for i in 1..self.file.names.len() {
+      if self.file.numbered(self.file.names[i]) == i {
+        out.push(Section(self.file, self.style, self.file.names[i], i))
+      }
+    }
+    out
+  }
+
+  // The sections with one name, each with its own keys, for files that have several
+  // [Peer].
+  fn sections_called(self, name: String) -> List[Section] {
+    var out: List[Section] = []
+    let number = self.file.numbered(name)
+    for place in number < 1 ? [] : self.file.places[number] {
+      var end = place + 1
+      while end < self.file.count() and not self.file.is_section(end) {
+        end++
+      }
+      out.push(Section(self.file, self.style, name, number, place, end))
+    }
+    out
+  }
+
+  fn get(self, key: String) -> String? {
+    self.section("").get(key)
+  }
+
+  fn all(self, key: String) -> List[String] {
+    self.section("").all(key)
+  }
+
+  fn has(self, key: String) -> Bool {
+    self.section("").has(key)
+  }
+
+  fn key(self, key: String) -> Key {
+    self.section("").key(key)
+  }
+
+  fn keys(self) -> List[String] {
+    self.section("").keys()
+  }
+
+  // The whole file as a type of your own.
+  fn decode[T](self) -> T! {
+    fill.fill(tree.of(self.file, true)?, 0, fn(s) => s)
+  }
+
+  // The whole file as a value of any shape, whose texts are all texts.
+  fn value(self) -> jsonvalue.Value! {
+    jsonvalue.parse(shape.json_of(tree.of(self.file, false)?, 0, false))
+  }
+
+  // ---- changing
+
+  fn set(self, key: String, value: Json) -> Document! {
+    self.section("").set(key, value)
+  }
+
+  fn add(self, key: String, value: Json) -> Document! {
+    self.section("").add(key, value)
+  }
+
+  fn remove(self, key: String) -> Document! {
+    self.section("").remove(key)
+  }
+
+  fn rename(self, key: String, name: String) -> Document! {
+    self.section("").rename(key, name)
+  }
+
+  fn set_comment(self, key: String, comment: String) -> Document! {
+    self.section("").set_comment(key, comment)
+  }
+
+  fn set_comment_above(self, key: String, comment: String) -> Document! {
+    self.section("").set_comment_above(key, comment)
+  }
+
+  // An empty section at the end of the file, unless there is one.
+  fn add_section(self, name: String) -> Document! {
+    if self.section(name).exists() {
+      return self
+    }
+    let text = edit.add_section(self.file, name, self.style)?
+    changed(self.file, self.style, text, "add the section `{short(name)}`")
+  }
+
+  /*
+    Puts a value over the file: its texts, numbers and lists into the keys that have
+    their names, and the values with fields into sections. What it doesn't name
+    stays, and null takes a key away.
+  */
+  fn merge(self, value: Json) -> Document! {
+    self.over("", jsonvalue.parse(value)?)
+  }
+
+  fn merge_value(self, v: jsonvalue.Value) -> Document! {
+    self.over("", v)
+  }
+
+  private fn over(self, name: String, v: jsonvalue.Value) -> Document! {
+    if not v.is_object() {
+      return Invalid("only a value with fields can go over a file, and this is {v.kind()}")
+    }
+    let keys = v.keys()
+    let items = v.items()
+    let child = self.file.options.dialect == options.Git ? "." : self.file.options.child
+    var d = self
+    for i in 0..keys.len() {
+      let section = d.section(name)
+      if items[i].is_object() {
+        if name != "" and child == "" {
+          return Invalid("`{short(name)}.{short(keys[i])}` has fields of its own, and sections have no others inside them here")
+        }
+        d = d.over(name == "" ? keys[i] : name + child + keys[i], items[i])?
+      } else if items[i].is_null() {
+        d = section.remove(keys[i])?
+      } else {
+        d = section.set_value(keys[i], items[i])?
+      }
+    }
+    d
+  }
+}
+
+// The text read again, which has to have what was asked for.
+private fn changed(before: File, style: WriteOptions, text: String, what: String) -> Document! {
+  match open(text, before.options, style) {
+    ok(d) -> d
+    err(e) -> Invalid("can't {what}: the file would be wrong. {e.message}", e.fields)
+  }
+}
+
+fn open(text: String, o: Options, style: WriteOptions) -> Document! {
+  Document(inside.resolved(file.read(text, o)?)?, style)
+}
+
+// ================================================================ a section
+
+type Section {
+  private file: File
+  private style: WriteOptions
+  name: String
+  private number: Int
+  // For one of several with the same name, its items.
+  private from: Int = -1
+  private to: Int = -1
+
+  fn exists(self) -> Bool {
+    self.number >= 0
+  }
+
+  private fn items(self, key: String) -> List[Int] {
+    if self.from < 0 {
+      return self.file.look(self.number, key)
+    }
+    var out: List[Int] = []
+    for i in self.from + 1..self.to {
+      if file.key_id(self.file.found.names[i], self.file.options) == file.key_id(key, self.file.options) {
+        out.push(i)
+      }
+    }
+    out.len() > 1 and self.file.options.twice != options.AllCount ? [self.file.options.twice == options.FirstCounts ? out[0] : out[out.len() - 1]] : out
+  }
+
+  // ---- reading
+
+  // The value of a key; `none` when it isn't there.
+  fn get(self, key: String) -> String? {
+    let items = self.items(key)
+    items.len() == 0 ? none : self.file.value(self.number, items[items.len() - 1])
+  }
+
+  // All the values of a key that comes several times, also with the rules that
+  // count only one of them.
+  fn all(self, key: String) -> List[String] {
+    var every = self.file
+    every.options.twice = options.AllCount
+    var out: List[String] = []
+    for i in Section(every, self.style, self.name, self.number, self.from, self.to).items(key) {
+      out.push(self.file.value(self.number, i))
+    }
+    out
+  }
+
+  fn has(self, key: String) -> Bool {
+    self.items(key).len() > 0
+  }
+
+  // The key itself, for its value as a number or a date, its line and its comments.
+  fn key(self, key: String) -> Key {
+    let items = self.items(key)
+    key_of(self.file, key, self.number, items.len() == 0 ? -1 : items[items.len() - 1])
+  }
+
+  // The names of its keys, in the order of the file, each once.
+  fn keys(self) -> List[String] {
+    var out: List[String] = []
+    var seen: Map[String, Bool] = {}
+    if self.number < 0 {
+      return out
+    }
+    for i in self.file.keys[self.number] {
+      let name = self.file.found.names[i]
+      let id = file.key_id(name, self.file.options)
+      if not seen.has(id) and (self.from < 0 or (i > self.from and i < self.to)) {
+        seen[id] = true
+        out.push(name)
+      }
+    }
+    out
+  }
+
+  // Its lines as they are, for those in `text_sections`.
+  fn lines(self) -> String {
+    if self.number < 1 {
+      return ""
+    }
+    var parts: List[String] = []
+    for place in self.from < 0 ? self.file.places[self.number] : [self.from] {
+      var next = place + 1
+      while next < self.file.count() and not self.file.is_section(next) {
+        next++
+      }
+      let end = next < self.file.count() ? self.file.mark(next, 1) : self.file.text.len()
+      parts.push(self.file.text.slice(self.file.mark(place, 2), end))
+    }
+    parts.join("")
+  }
+
+  // The section as a type of your own, with those inside it.
+  fn decode[T](self) -> T! {
+    if self.number < 0 {
+      return NotFound("there is no section `{short(self.name)}`")
+    }
+    if self.from >= 0 {
+      let t = tree.of(only(self.file, self.from, self.to)?, true)?
+      return fill.fill(t, node_of(t, 1), fn(s) => s)
+    }
+    let t = tree.of(self.file, true)?
+    fill.fill(t, node_of(t, self.number), fn(s) => s)
+  }
+
+  // The line of its name, from 1; 0 when it isn't there.
+  fn line(self) -> Int {
+    let place = self.place()
+    place < 0 ? 0 : line_of(self.file.text, self.file.mark(place, 3))
+  }
+
+  // The comment after its name.
+  fn comment(self) -> String {
+    self.place() < 0 ? "" : edit.comment(self.file, self.place())
+  }
+
+  // The comment on the lines right above it.
+  fn comment_above(self) -> String {
+    self.place() < 0 ? "" : edit.comment_above(self.file, self.place())
+  }
+
+  // Where it starts, the first time.
+  private fn place(self) -> Int {
+    self.from >= 0 ? self.from : self.number < 1 ? -1 : self.file.places[self.number][0]
+  }
+
+  // ---- changing
+
+  /*
+    A change in one of several sections with the same name: its lines are opened
+    alone, changed, and put back.
+  */
+  private fn alone(self, change: fn(Section) -> Document!) -> Document! {
+    let f = self.file
+    let start = f.mark(self.from, 1)
+    let end = self.to < f.count() ? edit.above(f, f.mark(self.to, 1)) : f.text.len()
+    var o = f.options
+    o.inside = options.Nothing
+    let own = open(f.text.slice(start, end), o, self.style)?
+    let new = change(own.section(self.name))?
+    changed(f, self.style, edit.spliced(f.text, start, end, new.text()), "change one of the sections called `{short(self.name)}`")
+  }
+
+  private fn there(self, key: String) -> Int! {
+    let items = self.number < 0 ? [] : self.file.items(self.number, key)
+    if items.len() == 0 {
+      return NotFound("there is no key `{short(key)}` in {self.name == "" ? "the file, before its sections" : "the section `{short(self.name)}`"}")
+    }
+    items[items.len() - 1]
+  }
+
+  /*
+    Gives a key another value, in its place. One that isn't there goes at the end of
+    its section, and a section that isn't there at the end of the file. A list is
+    written on one line, or as a key for each when `twice` is AllCount.
+  */
+  fn set(self, key: String, value: Json) -> Document! {
+    self.set_value(key, jsonvalue.parse(value)?)
+  }
+
+  fn set_value(self, key: String, v: jsonvalue.Value) -> Document! {
+    if self.from >= 0 {
+      return self.alone(fn(s) => s.set_value(key, v))
+    }
+    if v.is_object() or v.is_null() {
+      return Invalid("`{short(key)}` can be a text, a number, true, false or a list, and this is {v.kind()}")
+    }
+    if v.is_array() {
+      return self.set_list(key, v)
+    }
+    self.checked(edit.set(self.file, self.name, key, value_of(v), self.style)?, key, value_of(v), false)
+  }
+
+  private fn set_list(self, key: String, v: jsonvalue.Value) -> Document! {
+    let o = self.file.options
+    let php = options.is_php(o)
+    if php or o.twice == options.AllCount {
+      var d = self.exists() ? self.remove(key)? : Document(self.file, self.style)
+      for item in v.items() {
+        d = d.section(self.name).add_value(php ? "{key}[]" : key, item)?
+      }
+      return d
+    }
+    var texts: List[String] = []
+    for item in v.items() {
+      let text = value_of(item).text
+      if item.is_object() or item.is_array() or text == "" or text.trim() != text or o.items == "" or text.contains(o.items) {
+        return Invalid("`{short(key)}` can't be on one line with `{o.items}` between its items: `add` writes a line for each, and the rule `twice: AllCount` reads them")
+      }
+      texts.push(text)
+    }
+    self.set_value(key, jsonvalue.string(texts.join(o.items.trim() == "" ? o.items : "{o.items} ")))
+  }
+
+  // Writes the key once more, after the others with its name.
+  fn add(self, key: String, value: Json) -> Document! {
+    self.add_value(key, jsonvalue.parse(value)?)
+  }
+
+  fn add_value(self, key: String, v: jsonvalue.Value) -> Document! {
+    if self.from >= 0 {
+      return self.alone(fn(s) => s.add_value(key, v))
+    }
+    if v.is_object() or v.is_array() or v.is_null() {
+      return Invalid("`{short(key)}` can be a text, a number, true or false here, and this is {v.kind()}")
+    }
+    let text = value_of(v)
+    self.checked(edit.add(self.file, self.name, key, text, self.style)?, key, text, true)
+  }
+
+  // Takes a key away, each time that it comes, with the comments about it: the one
+  // after it, and those on the lines right above.
+  fn remove(self, key: String) -> Document! {
+    if self.from >= 0 {
+      return self.alone(fn(s) => s.remove(key))
+    }
+    if self.number < 0 {
+      return Document(self.file, self.style)
+    }
+    changed(self.file, self.style, edit.remove(self.file, self.number, key), "remove `{short(key)}`")
+  }
+
+  // Gives a key another name, in its place.
+  fn rename(self, key: String, name: String) -> Document! {
+    if self.from >= 0 {
+      return self.alone(fn(s) => s.rename(key, name))
+    }
+    self.there(key)?
+    if self.file.items(self.number, name).len() > 0 {
+      return Invalid("there is a key `{short(name)}` already")
+    }
+    let text = edit.rename(self.file, self.number, key, name, self.style)?
+    changed(self.file, self.style, text, "rename `{short(key)}`")
+  }
+
+  // The comment after a value; "" takes it away.
+  fn set_comment(self, key: String, comment: String) -> Document! {
+    if self.from >= 0 {
+      return self.alone(fn(s) => s.set_comment(key, comment))
+    }
+    let i = self.there(key)?
+    let value = self.file.found.values[i]
+    self.checked(edit.set_comment(self.file, i, comment)?, self.file.found.names[i], Value(value, true), false)
+  }
+
+  // The comment on the lines right above a key.
+  fn set_comment_above(self, key: String, comment: String) -> Document! {
+    if self.from >= 0 {
+      return self.alone(fn(s) => s.set_comment_above(key, comment))
+    }
+    let i = self.there(key)?
+    changed(self.file, self.style, edit.set_comment_above(self.file, i, comment), "write a comment")
+  }
+
+  // The comment above the section itself.
+  fn set_own_comment(self, comment: String) -> Document! {
+    if self.place() < 0 {
+      return NotFound("there is no section `{short(self.name)}`")
+    }
+    changed(self.file, self.style, edit.set_comment_above(self.file, self.place(), comment), "write a comment")
+  }
+
+  // Takes the section away, with all that's in it and the sections inside it.
+  fn remove_all(self) -> Document! {
+    let f = self.file
+    if self.from >= 0 {
+      let end = self.to < f.count() ? edit.above(f, f.mark(self.to, 1)) : f.text.len()
+      let without = edit.spliced(f.text, edit.above(f, f.mark(self.from, 1)), end, "")
+      return changed(f, self.style, without, "remove one of the sections called `{short(self.name)}`")
+    }
+    if self.number < 1 {
+      return Document(self.file, self.style)
+    }
+    changed(self.file, self.style, edit.remove_section(self.file, self.name), "remove the section `{short(self.name)}`")
+  }
+
+  // Gives the section another name, and those inside it with it.
+  fn rename_to(self, name: String) -> Document! {
+    if self.from >= 0 {
+      return self.alone(fn(s) => s.rename_to(name))
+    }
+    if self.number < 1 {
+      return NotFound("there is no section `{short(self.name)}`")
+    }
+    if self.file.numbered(name) >= 0 {
+      return Invalid("there is a section `{short(name)}` already")
+    }
+    changed(self.file, self.style, edit.rename_section(self.file, self.name, name)?, "rename the section `{short(self.name)}`")
+  }
+
+  // The new text, once it's read again and the key has this value there.
+  private fn checked(self, text: String, key: String, value: Value, more: Bool) -> Document! {
+    let what = "write `{short(key)}`"
+    let d = changed(self.file, self.style, text, what)?
+    let f = d.file
+    let number = f.numbered(self.name)
+    var right = false
+    for i in number < 0 ? [] : f.keys[number] {
+      right = right or (f.found.names[i] == key or file.key_id(f.found.names[i], f.options) == file.key_id(key, f.options)) and f.found.values[i] == value.read_back(f.options)
+    }
+    // Nothing else may have come with it.
+    let before = self.file.count()
+    let most = before + (self.exists() ? 1 : 2)
+    if not right or f.count() > most or (more and f.count() <= before) {
+      return Invalid("can't {what}: the file would say something else")
+    }
+    d
+  }
+}
+
+// A file with the items of one place only.
+private fn only(f: File, from: Int, to: Int) -> File! {
+  var found = f.found
+  found.items = found.items.slice(from * 8, to * 8)
+  found.names = found.names.slice(from, to)
+  found.values = found.values.slice(from, to)
+  found.kinds = found.kinds.len() > 0 ? found.kinds.slice(from, to) : []
+  file.index(f.text, f.options, found)
+}
+
+// The node of a section that is there.
+private fn node_of(t: tree.Tree, number: Int) -> Int {
+  var node = 0
+  while t.kinds[node] != tree.OBJECT or t.sections[node] != number {
+    node++
+  }
+  node
+}

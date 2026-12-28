@@ -1,0 +1,290 @@
+/*
+  pieces: a key with its value, and the name of a section, as a file has them.
+
+  What's written here is read again before it's used: a value can't come out as
+  another one, nor bring a line of its own into the file, whatever is in it.
+*/
+
+import jsonvalue
+import reading.file.{short}
+import reading.marks.{ENTRY, HOW_BARE, KIND_TEXT, SECTION}
+import reading.options.{Options}
+import reading.texts.{has}
+
+// A text, a number, `true` or `false`, and which of them it was: PHP reads `5` and
+// "5" as two things.
+type Value {
+  text: String
+  is_text: Bool = true
+
+  // What a file gives back for it.
+  fn read_back(self, o: Options) -> String {
+    let yes_or_no = not self.is_text and o.dialect == options.Php
+    yes_or_no and self.text == "true" ? "1" : yes_or_no and self.text == "false" ? "" : self.text
+  }
+}
+
+fn value_of(v: jsonvalue.Value) -> Value {
+  match v {
+    Null -> Value("")
+    Str(s) -> Value(s)
+    _ -> Value(v.encode(), false)
+  }
+}
+
+// The same rules without what depends on the rest of a file.
+fn alone(o: Options) -> Options {
+  var out = o
+  out.text_sections = []
+  out.numbered_keys = false
+  out.skip_wrong_lines = false
+  out.names = {}
+  out
+}
+
+private fn is_letter_or_digit(c: Int) -> Bool {
+  ((c | 32) >= 97 and (c | 32) <= 122) or (c >= 48 and c <= 57)
+}
+
+// Letters, digits and the signs that mean nothing anywhere.
+private fn is_calm(c: Int) -> Bool {
+  is_letter_or_digit(c) or c == 45 or c == 46 or c == 47 or c == 95
+}
+
+private fn is_safe(text: String) -> Bool {
+  for i in 0..text.len() {
+    if not is_calm(text.byte(i)) {
+      return false
+    }
+  }
+  // Not a `-` first, which can have a meaning.
+  text.len() > 0 and text.byte(0) >= 48
+}
+
+/*
+  Whether a text without surprises can go into a file of this dialect as it is:
+  letters and digits, with spaces and signs that mean nothing after the first one.
+  All else is written and read back, which takes longer.
+*/
+private fn is_plain(key: String, value: String, o: Options) -> Bool {
+  match o.dialect {
+    Usual, Python, Properties -> is_safe(key) and is_easy(value, o.comments, o.comments_after) and is_usual(o.comments, o.comments_after, o.separators)
+    _ -> false
+  }
+}
+
+private fn is_easy(value: String, comments: String, comments_after: String) -> Bool {
+  let size = value.len()
+  if size == 0 or not is_letter_or_digit(value.byte(0)) or value.byte(size - 1) == 32 {
+    return false
+  }
+  for i in 1..size {
+    let c = value.byte(i)
+    // space ( ) + , : = @
+    let known = c == 32 or c == 40 or c == 41 or c == 43 or c == 44 or c == 58 or c == 61 or c == 64
+    if not is_calm(c) and (not known or has(comments, c) or has(comments_after, c)) {
+      return false
+    }
+  }
+  true
+}
+
+// Whether no letter, digit or the like was made a sign with a meaning.
+private fn is_usual(comments: String, comments_after: String, separators: String) -> Bool {
+  not has_calm(comments) and not has_calm(comments_after) and not has_calm(separators)
+}
+
+private fn has_calm(signs: String) -> Bool {
+  for i in 0..signs.len() {
+    if is_calm(signs.byte(i)) {
+      return true
+    }
+  }
+  false
+}
+
+// ================================================================ values
+
+private fn between(value: String, quote: String) -> String {
+  quote + value.replace("\\", "\\\\").replace(quote, "\\{quote}") + quote
+}
+
+private fn on_one_line(value: String) -> String {
+  value.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+private fn hex4(n: Int) -> String {
+  var out = ""
+  for i in 0..4 {
+    let digit = (n >> (12 - 4 * i)) & 15
+    out += "0123456789abcdef".slice(digit, digit + 1)
+  }
+  "\\u{out}"
+}
+
+// As Java writes them: `ascii` makes \u00e9 of é, for programs that read .properties
+// as ISO-8859-1.
+fn for_java(text: String, key: Bool, ascii: Bool) -> String {
+  var out: List[Byte] = []
+  var i = 0
+  while i < text.len() {
+    let c = text.byte(i)
+    let blank = c == 32 and (key or i == 0)
+    let sign = c == 61 or c == 58 or ((c == 35 or c == 33) and i == 0)
+    if c >= 0x80 and ascii {
+      let size = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2
+      var code = c & (0x7F >> size)
+      for k in 1..size {
+        code = (code << 6) | (text.byte(i + k) & 0x3F)
+      }
+      let high = code >= 0x10000 ? hex4(0xD800 + ((code - 0x10000) >> 10)) + hex4(0xDC00 + ((code - 0x10000) & 0x3FF)) : hex4(code)
+      out.append(high.to_bytes())
+      i += size
+      continue
+    }
+    let letter = match c {
+      10 -> 110
+      13 -> 114
+      9 -> 116
+      12 -> 102
+      92 -> 92
+      _ -> blank or (key and sign) ? c : 0
+    }
+    if letter > 0 {
+      out.push(92)
+    }
+    out.push(letter > 0 ? letter : c)
+    i++
+  }
+  out.to_bytes().to_string() ?? ""
+}
+
+/*
+  The ways to write a value, the best first. The first one that is read as this
+  value again is the one to use.
+*/
+fn ways(v: Value, o: Options, quoted: Bool, ascii: Bool) -> List[String] {
+  let value = v.text
+  if not v.is_text and options.is_php(o) {
+    return [value]
+  }
+  match o.dialect {
+    Properties -> [for_java(value, false, ascii)]
+    Git -> {
+      let one = between(value, "\"").replace("\n", "\\n").replace("\t", "\\t")
+      quoted ? [one] : [value, one]
+    }
+    Php, PhpTyped -> {
+      let one = "\"{value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+      let number = is_safe(value) and value.byte(0) >= 48 and value.byte(0) <= 57
+      number and not quoted ? [value, one, "'{value}'"] : [one, "'{value}'"]
+    }
+    PhpRaw -> quoted ? ["\"{value}\""] : [value, "\"{value}\""]
+    _ -> {
+      // One that opens with the quotes of several lines could go on to close further
+      // down the file.
+      let opens = o.long_quotes and (value.starts_with("`") or value.starts_with("\"\"\""))
+      var out: List[String] = quoted or opens ? [] : [value]
+      if o.quotes {
+        out.push("\"{value}\"")
+        out.push(between(value, "\""))
+        out.push(on_one_line(between(value, "\"")))
+        out.push("'{value}'")
+      }
+      if o.long_quotes {
+        out.push("\"\"\"{value}\"\"\"")
+        out.push("`{value}`")
+      }
+      if o.escapes == options.Everywhere {
+        out.push(on_one_line(value.replace("\\", "\\\\")))
+      }
+      if o.continued == options.WhenIndented {
+        out.push(value.replace("\n", "\n\t"))
+      }
+      if quoted and not opens {
+        out.push(value)
+      }
+      out
+    }
+  }
+}
+
+private fn key_ways(key: String, o: Options, ascii: Bool) -> List[String] {
+  if o.dialect == options.Properties {
+    return [for_java(key, true, ascii)]
+  }
+  o.quotes and o.dialect != options.Git and not options.is_php(o) ? [key, "\"{key}\"", "'{key}'"] : [key]
+}
+
+// Whether a line is one key with its value, and nothing else. There's a line after
+// it, as there would be in a file.
+fn reads_as(line: String, key: String, value: Value, o: Options) -> Bool {
+  let before = o.needs_section ? 1 : 0
+  match texts.read("{before == 1 ? "[a]\n" : ""}{line}\n", alone(o)) {
+    ok(found) -> {
+      let n = found.names.len() - 1
+      n == before and found.items[8 * n] == ENTRY and found.names[n] == key and found.values[n] == value.read_back(o) and (found.kinds.len() == 0 or not value.is_text or found.kinds[n] == KIND_TEXT) and found.items[8 * n + 7] & HOW_BARE == 0
+    }
+    err(_) -> false
+  }
+}
+
+/*
+  A line, or several, with a key and its value: `before` stands before the key, and
+  `separator` between the two.
+*/
+fn entry(before: String, key: String, separator: String, value: Value, o: Options, quoted: Bool, ascii: Bool) -> String! {
+  if not quoted and is_plain(key, value.text, o) {
+    return before + key + separator + value.text
+  }
+  let names = key_ways(key, o, ascii)
+  for name in names {
+    for way in ways(value, o, quoted, ascii) {
+      let line = before + name + separator + way
+      if reads_as(line, key, value, o) {
+        return line
+      }
+    }
+  }
+  for name in names {
+    if reads_as(before + name + separator + "1", key, Value("1", false), o) {
+      return Invalid("the value of `{short(key)}` can't be written in a file of `{o.dialect.text()}`: it would be read as another one")
+    }
+  }
+  Invalid("`{short(key)}` can't be a key in a file of `{o.dialect.text()}`")
+}
+
+// ================================================================ sections
+
+// [name], or [name "rest"] for Git.
+fn header(name: String, o: Options) -> String! {
+  let dot = o.dialect == options.Git ? name.find(".") ?? -1 : -1
+  let plain = dot < 0 ? "[{name}]" : "[{name.slice(0, dot)} \"{name.slice(dot + 1, name.len()).replace("\\", "\\\\").replace("\"", "\\\"")}\"]"
+  for line in options.is_php(o) ? ["[\"{name.replace("\\", "\\\\").replace("\"", "\\\"")}\"]", plain, "['{name}']"] : [plain] {
+    let text = options.is_php(o) and is_safe(name) ? plain : line
+    match texts.read(text + "\n", alone(o)) {
+      ok(found) -> {
+        if found.names.len() == 1 and found.items[0] == SECTION and found.names[0] == name {
+          return text
+        }
+      }
+      err(_) -> {}
+    }
+  }
+  Invalid("`{short(name)}` can't be the name of a section in a file of `{o.dialect.text()}`")
+}
+
+// ================================================================ comments
+
+// A comment with its sign, one line for each of its own; "" for none.
+fn comment(text: String, o: Options) -> String {
+  if text == "" {
+    return ""
+  }
+  let sign = o.dialect == options.Properties or o.dialect == options.Python or o.comments == "" ? "#" : o.comments.slice(0, 1)
+  var out: List[String] = []
+  for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+    out.push(line == "" ? sign : "{sign} {line}")
+  }
+  out.join("\n")
+}

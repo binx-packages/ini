@@ -1,0 +1,13 @@
+[package]
+name = "speed"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+rust-ini = "0.21"
+configparser = "3"
+java-properties = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1

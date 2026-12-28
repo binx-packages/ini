@@ -1,0 +1,68 @@
+/*
+  hostile_test: files made to be slow. With time that grows with the square of the
+  size, one of these would take minutes.
+*/
+
+import ini
+import jsonvalue
+
+fn test_files_made_to_be_slow() {
+  let pieces = [
+    // One key many times.
+    "a=1\n",
+    // Sections many times.
+    "[a]\n",
+    // Open brackets.
+    "[",
+    // A long section.
+    "a.",
+    // Quotes.
+    "\"",
+    // Lines that go on.
+    "a=\\\n",
+    // Indented lines.
+    " a\n",
+    // Backslashes.
+    "\\",
+    // Long quotes.
+    "a=\"\"\"\n",
+    // Backticks.
+    "a=`\n",
+    // Escapes.
+    "\\u00e9",
+    // Names inside.
+    "$\{a}",
+    // Lists of PHP.
+    "a[]=1\n",
+    // Brackets of PHP.
+    "a[x",
+    // Parentheses.
+    "(",
+    // Spaces.
+    " ",
+    // Empty lines.
+    "\n",
+    // Percent.
+    "%(a)s",
+    // Joined words.
+    "x\"y\"",
+    // Comments.
+    ";\n",
+  ]
+  for piece in pieces {
+    for d in [ini.Usual, ini.Php, ini.Python, ini.Git, ini.Properties] {
+      for head in ["b=", ""] {
+        var o = ini.options(d)
+        o.max_depth = 1_000_000
+        o.inside = head == "" ? ini.Nothing : ini.Dollar
+        match ini.open_with("{d == ini.Usual or d == ini.Php or d == ini.Properties ? "" : "[s]\n"}{head}{piece.repeat(400_000 / piece.len())}", o) {
+          ok(doc) -> {
+            let _ = doc.value() catch jsonvalue.Null
+            assert(doc.keys().len() < 3, "")
+          }
+          err(e) -> assert(e.message.starts_with("line "), e.message)
+        }
+      }
+    }
+  }
+}

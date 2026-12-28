@@ -1,0 +1,121 @@
+/*
+  speed: reading, filling, writing and editing, beside the same in Go (bench/go) and
+  Rust (bench/rust), on the same files.
+
+    binx run bench/speed.bx                 as a program is built by default
+    binx run --unchecked bench/speed.bx     tuned
+
+  Each line has a name, the best time of several turns in microseconds, and a number
+  that must be the same in the three languages.
+*/
+
+import ini
+import time
+
+type Database {
+  host: String
+  port: Int
+  name: String
+  ssl: Bool
+  timeout: Float
+}
+
+type Settings {
+  app: String
+  database: Database
+}
+
+let SMALL = "app = shop\n\n; where the orders are\n[database]\nhost = db.example.ca\nport = 5432\nname = orders\nssl = true\ntimeout = 2.5\n"
+
+// The best time of a turn, for one of its `per` parts.
+fn show(name: String, per: Int, turns: Int, work: fn() -> Int) {
+  var best = 1 << 62
+  var sum = 0
+  for _ in 0..turns {
+    let start = time.now_ns()
+    sum = work()
+    let took = time.now_ns() - start
+    best = took < best ? took : best
+  }
+  print("{name}\t{(best.to_float() / per.to_float() / 1000.0).fixed(2)}\t{sum}")
+}
+
+fn must[T](got: T!) -> T {
+  got catch e { panic(e.message) }
+}
+
+// 500 sections of 20 keys, with a comment in each.
+fn big_ini() -> String {
+  var parts: List[String] = []
+  for s in 0..500 {
+    parts.push("; about section {s}\n[section{s}]\n")
+    for k in 0..20 {
+      parts.push("key{k} = the value {s * k} of this key\n")
+    }
+    parts.push("\n")
+  }
+  parts.join("")
+}
+
+fn big_properties() -> String {
+  var parts: List[String] = []
+  for s in 0..500 {
+    parts.push("# about section {s}\n")
+    for k in 0..20 {
+      parts.push("section{s}.key{k}=the value {s * k} of caf\\u00e9\n")
+    }
+  }
+  parts.join("")
+}
+
+fn lengths(doc: ini.Document) -> Int {
+  var sum = 0
+  for s in doc.sections() {
+    for key in s.keys() {
+      sum += (s.get(key) ?? "").len()
+    }
+  }
+  sum
+}
+
+fn main() {
+  let big = big_ini()
+  let properties = big_properties()
+  let java = ini.options(ini.Properties)
+  let doc = must(ini.open(big))
+  let jdoc = must(ini.open_with(properties, java))
+  let tree = must(ini.parse(big))
+  show("read a small file and one value", 1000, 20, fn() -> Int {
+    var sum = 0
+    for _ in 0..1000 {
+      sum += (must(ini.open(SMALL)).section("database").get("host") ?? "").len()
+    }
+    sum
+  })
+  show("fill a type from a small file", 1000, 20, fn() -> Int {
+    var sum = 0
+    for _ in 0..1000 {
+      let s: Settings = ini.read(SMALL) catch e { panic(e.message) }
+      sum += s.database.port
+    }
+    sum
+  })
+  show("read 10,000 keys", 1, 15, fn() => must(ini.open(big)).section("section499").keys().len())
+  show("read 10,000 keys and ask them all", 1, 15, fn() => lengths(must(ini.open(big))))
+  show("ask one value of 10,000", 1000, 20, fn() -> Int {
+    var sum = 0
+    for i in 0..1000 {
+      sum += (doc.section("section{i % 500}").get("key7") ?? "").len()
+    }
+    sum
+  })
+  show("write 10,000 keys", 1, 15, fn() => must(ini.write(tree)).len())
+  show("read 10,000 properties", 1, 15, fn() => (must(ini.open_with(properties, java)).get("section499.key19") ?? "").len())
+  show("ask one property of 10,000", 1000, 20, fn() -> Int {
+    var sum = 0
+    for i in 0..1000 {
+      sum += (jdoc.get("section{i % 500}.key7") ?? "").len()
+    }
+    sum
+  })
+}

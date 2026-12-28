@@ -1,0 +1,334 @@
+/*
+  fill: a type of your own from a file, and what's wrong when it can't be.
+
+  `json.decode` fills the type. A file doesn't say that `1` is a text here and a
+  number there, so the first answer can name places that want something else:
+  they're written that way and it's asked again, until all is well or nothing is
+  left to try.
+*/
+
+import json
+import jsonvalue
+import reading.file.{File, short}
+import reading.marks.{column_of, line_of}
+import reading.options.{Options}
+import reading.shape.{AS_IT_LOOKS, BOOL, LIST, NOTHING, NUMBER, Spot, TEXT, Writer}
+import reading.tree.{Tree, bool_of, number_of}
+
+// More than any type needs: a list of sections with a list of numbers takes 4.
+let ROUNDS = 12
+
+// ================================================================ filling
+
+/*
+  The type filled with a section, all of the file for 0. `whole` makes the text to
+  read of the section's own.
+*/
+fn fill[T](t: Tree, node: Int, whole: fn(String) -> String) -> T! {
+  let o = t.file.options
+  let quick: T? = json.decode(whole(shape.json_of(t, node, true)))
+  match quick {
+    some(v) -> {
+      if not o.known_keys {
+        return v
+      }
+    }
+    none -> {}
+  }
+
+  var forms: Map[String, Int] = {}
+  var round = 0
+  while true {
+    round++
+    var w = Writer(t, true, forms, true, o.max_inside)
+    w.write(node, "")
+    if w.room < 0 {
+      return Invalid("the file doesn't fit its type, and its names are too long to say where: `max_inside` allows {o.max_inside} bytes")
+    }
+    let text = w.out.join("")
+    let got: T! = json.decode(whole(text))
+    match got {
+      ok(v) -> {
+        if o.known_keys {
+          check_keys(t.file, jsonvalue.parse(text)?, jsonvalue.from(v), w.spots)?
+        }
+        return v
+      }
+      err(e) -> {
+        let others = other_forms(w.spots, e.fields, o)
+        if others.len() == 0 or round > ROUNDS {
+          refusal(t.file, w.spots, e)?
+        }
+        for path in others.keys() {
+          forms[path] = others[path] ?? AS_IT_LOOKS
+        }
+      }
+    }
+  }
+}
+
+// What else to write in the places at fault: nothing for those where no other way
+// is left.
+private fn other_forms(spots: Map[String, Spot], wrong: Map[String, String], o: Options) -> Map[String, Int] {
+  var out: Map[String, Int] = {}
+  for path in wrong.keys() {
+    match spots[path] {
+      some(spot) -> {
+        let form = other_form(spot, wrong[path] ?? "", o)
+        if form != spot.form {
+          out[path] = form
+        }
+      }
+      none -> {}
+    }
+  }
+  out
+}
+
+private fn other_form(spot: Spot, why: String, o: Options) -> Int {
+  if why == "must be a list" {
+    return LIST
+  }
+  if spot.many or spot.form == NOTHING {
+    return spot.form
+  }
+  let form = match why {
+    "must be text" -> TEXT
+    "must be a whole number", "must be a number" -> (number_of(spot.text, o) ?? "") != "" ? NUMBER : AS_IT_LOOKS
+    "must be true or false" -> is_true(bool_of(spot.text, o)) or is_false(bool_of(spot.text, o)) ? BOOL : AS_IT_LOOKS
+    _ -> why.starts_with("must be one of") or why == "must be a date" ? TEXT : AS_IT_LOOKS
+  }
+  // `port =` says that there is none.
+  spot.text == "" and (form == AS_IT_LOOKS or form == spot.form) ? NOTHING : form == AS_IT_LOOKS ? spot.form : form
+}
+
+private fn is_true(yes: Bool?) -> Bool {
+  yes ?? false
+}
+
+private fn is_false(yes: Bool?) -> Bool {
+  not (yes ?? true)
+}
+
+// ================================================================ what's wrong
+
+/*
+  Several messages as one failure: each on a line of its own, and in the fields the
+  first one's `line`, `column`, `path` and `message`, how many there are (`count`),
+  then `line_2`, `column_2` and so on for the others.
+*/
+type Report {
+  file: File
+  messages: List[String] = []
+  fields: Map[String, String] = {}
+  more: Bool = false
+
+  var fn add(self, item: Int, which: Int, path: String, what: String) {
+    let n = self.messages.len()
+    if n >= (self.file.options.max_faults < 1 ? 1 : self.file.options.max_faults) {
+      self.more = true
+      return
+    }
+    let at = item < 0 ? 0 : self.file.mark(item, which)
+    let line = line_of(self.file.text, at)
+    let column = column_of(self.file.text, at)
+    let message = "line {line}, column {column}: {what}"
+    let mark = n == 0 ? "" : "_{n + 1}"
+    self.messages.push(message)
+    self.fields["line{mark}"] = "{line}"
+    self.fields["column{mark}"] = "{column}"
+    self.fields["path{mark}"] = path
+    self.fields["message{mark}"] = message
+    self.fields["count"] = "{n + 1}"
+  }
+
+  fn failure(self) -> ! {
+    return Invalid(self.messages.join("\n") + (self.more ? "\nand there are others" : ""), self.fields)
+  }
+}
+
+type Fault {
+  path: String
+  item: Int
+}
+
+private fn refusal(f: File, spots: Map[String, Spot], e: Error) -> ! {
+  var faults: List[Fault] = []
+  for path in e.fields.keys() {
+    let here = spots.has(path) ? path : path.slice(0, before_dot(path))
+    faults.push(Fault(path, item_of(spots, here)))
+  }
+  faults.sort_by(fn(fault) => fault.item)
+
+  var r = Report(f)
+  for fault in faults {
+    if r.more {
+      break
+    }
+    let path = fault.path
+    let why = e.fields[path] ?? ""
+    match spots[path] {
+      some(spot) -> r.add(spot.item, spot.many ? 3 : 5, path, "`{short(path)}` {problem(spot, why)}")
+      none -> {
+        let cut = before_dot(path)
+        let around = path.slice(0, cut)
+        let key = cut == 0 ? path : path.slice(cut + 1, path.len())
+        let near = nearest(key, names_in(spots, around), jsonvalue.Null)
+        let hint = near == "" ? "" : ", and has `{short(near)}`: is it misspelled?"
+        r.add(fault.item, 3, path, "{around == "" ? "the file" : "`{short(around)}`"} needs the key `{key}`{hint}")
+      }
+    }
+  }
+  if faults.len() == 0 {
+    r.add(-1, 0, "", "the file doesn't fit its type: {e.message}")
+  }
+  r.failure()
+}
+
+private fn item_of(spots: Map[String, Spot], path: String) -> Int {
+  (spots[path] ?? Spot(-1, "", AS_IT_LOOKS)).item
+}
+
+private fn problem(spot: Spot, why: String) -> String {
+  let text = spot.text.contains("\n") or spot.text.len() > 60 ? "a longer text" : "`{spot.text}`"
+  let is_now = spot.many ? (spot.form == LIST ? "a list" : "a section") : spot.text == "" ? "empty" : text
+  let wanted = match why {
+    "must be text" -> "must be a text"
+    "must be true or false" -> "must be yes or no (`true`, `on`, `1`, `false`, `off`, `0` too)"
+    "must be a date" -> "must be a date and time, like `2026-12-27T09:30:00-05:00`"
+    "must have fields of its own" -> "must be a section"
+    "required" -> "needs a value"
+    _ -> why
+  }
+  "{wanted}, and it is {is_now}"
+}
+
+// Where the last `.` of a path is; 0 without one.
+private fn before_dot(path: String) -> Int {
+  var i = path.len() - 1
+  while i > 0 and path.byte(i) != 46 {
+    i -= 1
+  }
+  i < 0 ? 0 : i
+}
+
+private fn names_in(spots: Map[String, Spot], around: String) -> List[String] {
+  let start = around == "" ? "" : around + "."
+  var out: List[String] = []
+  for path in spots.keys() {
+    if path.len() > start.len() and path.starts_with(start) and before_dot(path) == around.len() {
+      out.push(path.slice(start.len(), path.len()))
+    }
+  }
+  out
+}
+
+// ================================================================ keys the type doesn't have
+
+// `sent` has the file's keys, and `kept` those that the type has.
+type Strange {
+  report: Report
+  spots: Map[String, Spot]
+  shared: Int
+  said: Map[Int, Bool] = {}
+
+  var fn look(self, sent: jsonvalue.Value, kept: jsonvalue.Value, path: String) {
+    let before = path == "" ? "" : path + "."
+    if sent.is_array() {
+      let items = kept.items()
+      let all = sent.items()
+      for i in 0..all.len() {
+        if i < items.len() {
+          self.look(all[i], items[i], "{before}{i}")
+        }
+      }
+    }
+    if not sent.is_object() or not kept.is_object() {
+      return
+    }
+    let names = sent.keys()
+    let values = sent.items()
+    for i in 0..names.len() {
+      let here = before + names[i]
+      match kept.get(names[i]) {
+        some(v) -> self.look(values[i], v, here)
+        none -> self.refuse(here, names[i], kept.keys(), sent)
+      }
+    }
+  }
+
+  private var fn refuse(self, path: String, name: String, takes: List[String], sent: jsonvalue.Value) {
+    let item = item_of(self.spots, path)
+    let file = self.report.file
+    // What a section has from another one was said there, or is for others.
+    if item >= 0 and (self.said.has(item) or file.section[item] == self.shared) {
+      return
+    }
+    self.said[item] = true
+    let near = nearest(name, takes, sent)
+    let help = if near == "" {
+      "those it takes are {takes.join(", ")}"
+    } else if near == name.replace("-", "_") {
+      "`{near}` is one, and the setting `dashes` reads `{name}` as it"
+    } else {
+      "did you mean `{near}`?"
+    }
+    self.report.add(item, 3, path, "nothing takes `{short(path)}`: {help}")
+  }
+}
+
+private fn check_keys(f: File, sent: jsonvalue.Value, kept: jsonvalue.Value, spots: Map[String, Spot]) -> ! {
+  let shared = f.options.shared_section == "" ? -1 : f.numbered(f.options.shared_section)
+  var s = Strange(Report(f), spots, shared)
+  s.look(sent, kept, "")
+  if s.report.messages.len() > 0 {
+    s.report.failure()?
+  }
+}
+
+// ================================================================ names that look alike
+
+// The name closest to `name` that `used` doesn't have, "" when none is close.
+private fn nearest(name: String, names: List[String], used: jsonvalue.Value) -> String {
+  let third = (name.len() + 1) / 3
+  var least = (name.len() < 2 ? 0 : third > 3 ? 3 : third) + 1
+  var best = ""
+  for n in names {
+    let taken = match used.get(n) {
+      some(_) -> true
+      none -> false
+    }
+    let d = taken ? least : distance(name.lower(), n.lower())
+    if d < least {
+      best = n
+      least = d
+    }
+  }
+  best
+}
+
+// How many letters to add, remove, change or swap with the next one, to get from
+// `a` to `b`.
+private fn distance(a: String, b: String) -> Int {
+  if a.len() > 64 or b.len() > 64 {
+    return 64
+  }
+  var before: List[Int] = []
+  var row: List[Int] = []
+  for j in 0..b.len() + 1 {
+    row.push(j)
+  }
+  for i in 0..a.len() {
+    var next = [i + 1]
+    for j in 0..b.len() {
+      let change = row[j] + (a.byte(i) == b.byte(j) ? 0 : 1)
+      let other = (next[j] < row[j + 1] ? next[j] : row[j + 1]) + 1
+      let swaps = i > 0 and j > 0 and a.byte(i) == b.byte(j - 1) and a.byte(i - 1) == b.byte(j)
+      let least = change < other ? change : other
+      next.push(swaps and before[j - 1] + 1 < least ? before[j - 1] + 1 : least)
+    }
+    before = row
+    row = next
+  }
+  row[b.len()]
+}

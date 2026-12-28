@@ -1,0 +1,198 @@
+/*
+  options: how a file is written. INI never had a standard, so each program
+  reads it in its own way. A dialect is one of those ways, and each of its rules
+  can be changed.
+*/
+
+// Whose files these are.
+enum Dialect {
+  // What most programs agree on.
+  Usual = "ini"
+  // As parse_ini_string of PHP: `on` is "1", `a[] = 5` a list.
+  Php = "php"
+  // The same with INI_SCANNER_RAW: values as they're written.
+  PhpRaw = "php-raw"
+  // The same with INI_SCANNER_TYPED: `on` is true, `5` a number.
+  PhpTyped = "php-typed"
+  // As configparser of Python: values go on over indented lines.
+  Python = "python"
+  // As .gitconfig: [remote "origin"].
+  Git = "git"
+  // Java's .properties: no sections, and escapes everywhere.
+  Properties = "properties"
+}
+
+// Where a `\` means something.
+enum Escapes {
+  Nowhere = "nowhere"
+  // `\"` and `\\` between double quotes: "C:\new" is what it looks like.
+  OfQuotes = "quotes"
+  // `\n`, `\t`, `\u00e9` and the others too, between double quotes.
+  InQuotes = "in-quotes"
+  // The same in all of a value.
+  Everywhere = "everywhere"
+}
+
+// How a value goes on over the next line.
+enum Continued {
+  Never = "never"
+  // With a `\` at the end of the line.
+  AfterBackslash = "backslash"
+  // When the next line is further to the right than the key.
+  WhenIndented = "indented"
+}
+
+// What it means when a key, or a section, comes twice.
+enum Twice {
+  LastCounts = "last"
+  FirstCounts = "first"
+  // A key is a list then, and a section has the keys of both.
+  AllCount = "all"
+  Refused = "refused"
+}
+
+// What stands for another value: see "Values inside values" in the README.
+enum Inside {
+  Nothing = "nothing"
+  // %(name)s, as Python has them.
+  Percent = "percent"
+  // ${name} and ${section:name}.
+  Dollar = "dollar"
+}
+
+/*
+  How a text is read. `ini.options(dialect)` gives those of a dialect:
+
+    var o = ini.options(ini.Usual)
+    o.twice = ini.AllCount
+
+  The rules from `comments` to `text_sections` are for Usual and Python: the
+  others always read a line as the program they come from does.
+*/
+type Options {
+  dialect: Dialect = Usual
+
+  // The signs that start a comment at the start of a line, and after a value.
+  comments: String = ";#"
+  comments_after: String = ";#"
+  // Only after a space there, so that `a#b` is a value.
+  comment_after_space: Bool = true
+
+  // What stands between a key and its value.
+  separators: String = "=:"
+
+  // Takes off the "" or '' around a value, or around a key.
+  quotes: Bool = true
+  // Values of several lines between """ and """, or between ` and `.
+  long_quotes: Bool = true
+  escapes: Escapes = OfQuotes
+  continued: Continued = Never
+
+  // A key alone on its line, like `skip-networking`, is "true".
+  bare_keys: Bool = false
+  // Leaves out the lines that can't be read, in place of a failure.
+  skip_wrong_lines: Bool = false
+  // The keys called `-` become #1, #2, #3.
+  numbered_keys: Bool = false
+  // The sections whose lines are only text: `section.lines()` has them.
+  text_sections: List[String] = []
+
+  // Keys and sections that come twice.
+  twice: Twice = LastCounts
+  sections_twice: Twice = AllCount
+  // Port, port and PORT are the same.
+  any_case_keys: Bool = false
+  any_case_sections: Bool = false
+  // Refuses keys before the first section.
+  needs_section: Bool = false
+
+  // [server.tls] is inside [server]: what stands between ("": nothing does). For
+  // Properties, the key `server.port` fills the field `port` of `server`.
+  child: String = "."
+  // A key that [server.tls] doesn't have is looked for in [server].
+  inherits: Bool = false
+  // The section whose keys all the others have too.
+  shared_section: String = ""
+
+  // Values that stand for others: `inside.bx`.
+  inside: Inside = Nothing
+  // More names for them, like the variables of the environment.
+  names: Map[String, String] = {}
+  // For PHP: what a word without quotes stands for.
+  constants: Map[String, String] = {}
+
+  // When it fills a type: refuse keys that the type doesn't have.
+  known_keys: Bool = false
+  // `max-size` fills the field `max_size`: a field can't have a `-`.
+  dashes: Bool = false
+  // Other names for keys: {"type": "kind"}.
+  rename: Map[String, String] = {}
+  // What separates the items when a field is a list and its key comes once.
+  items: String = ","
+  // How many wrong values to name.
+  max_faults: Int = 100
+
+  // The whole text at most this many bytes (0: no limit).
+  max_size: Int = 67_108_864
+  // Sections inside sections, and values that stand for others, this deep.
+  max_depth: Int = 32
+  // How many bytes the values that stand for others may give together.
+  max_inside: Int = 16_777_216
+}
+
+fn options(dialect: Dialect) -> Options {
+  match dialect {
+    Usual -> Options()
+    Php, PhpRaw, PhpTyped -> Options(
+      dialect: dialect,
+      comments: ";",
+      comments_after: ";",
+      comment_after_space: false,
+      separators: "=",
+      long_quotes: false,
+      sections_twice: LastCounts,
+      child: "",
+    )
+    Python -> Options(
+      dialect: Python,
+      comments_after: "",
+      quotes: false,
+      long_quotes: false,
+      escapes: Nowhere,
+      continued: WhenIndented,
+      twice: Refused,
+      sections_twice: Refused,
+      any_case_keys: true,
+      needs_section: true,
+      child: "",
+      shared_section: "DEFAULT",
+    )
+    Git -> Options(
+      dialect: Git,
+      comment_after_space: false,
+      separators: "=",
+      long_quotes: false,
+      escapes: Everywhere,
+      continued: AfterBackslash,
+      bare_keys: true,
+      any_case_keys: true,
+    )
+    Properties -> Options(
+      dialect: Properties,
+      comments: "#!",
+      comments_after: "",
+      quotes: false,
+      long_quotes: false,
+      escapes: Everywhere,
+      continued: AfterBackslash,
+      bare_keys: true,
+    )
+  }
+}
+
+fn is_php(o: Options) -> Bool {
+  match o.dialect {
+    Php, PhpRaw, PhpTyped -> true
+    _ -> false
+  }
+}

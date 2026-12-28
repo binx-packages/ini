@@ -1,0 +1,106 @@
+/*
+  programs_test: the same answers as the programs that these files belong to, about
+  the thousands of files in tests/data. The programs in tools/compare made them.
+*/
+
+import helping.{assert_fails, lines, parsed, told}
+import ini
+import json
+import jsonvalue
+
+// PHP 8.5: parse_ini_string with its three modes.
+fn test_php() -> ! {
+  var in_part = 0
+  for line in lines("php.txt") {
+    let row = parsed(line).items()
+    let text = row[0].as_string() ?? ""
+    let dialects = [ini.Php, ini.PhpRaw, ini.PhpTyped]
+    for i in 0..3 {
+      var o = ini.options(dialects[i])
+      o.names = {"ALPHA": "one", "BETA": "two words"}
+      o.constants = {"E_ALL": "30719", "E_NOTICE": "8"}
+      let got = parsed(told(text, o))
+      if got.is_string() and not row[i + 1].is_bool() {
+        // A quote that isn't closed: PHP leaves out the rest of the file in silence.
+        assert((got.as_string() ?? "").contains("the quotes that open here aren't closed"), "{line}\n{i} {got.encode()}")
+        in_part++
+        continue
+      }
+      let same = got.is_string() or got.equals(row[i + 1])
+      assert(same, "{line}\n{i} {got.encode()}")
+    }
+  }
+  assert(in_part < 20, "{in_part}")
+}
+
+// Python 3.15: configparser, without values inside values and with both kinds.
+fn test_python() -> ! {
+  for line in lines("python.txt") {
+    let row = parsed(line).items()
+    let kind = row[0].as_string() ?? ""
+    var o = ini.options(ini.Python)
+    o.inside = kind == "plain" ? ini.Nothing : kind == "percent" ? ini.Percent : ini.Dollar
+    var got = parsed(told(row[1].as_string() ?? "", o))
+    if kind != "plain" {
+      got = got.without("DEFAULT")
+    }
+    assert(row[2].is_null() ? got.is_string() : got.equals(row[2]), "{line}\n{got.encode()}")
+  }
+}
+
+// Git 2.39: git config --list. That one made a space of each tab.
+fn test_git() -> ! {
+  for line in lines("git.txt") {
+    let row = parsed(line).items()
+    var want: Map[String, String] = {}
+    for pair in row[1].items() {
+      let name = pair.items()[0].as_string() ?? ""
+      want[name] = "{want[name] ?? ""}|{pair.items()[1].as_string() ?? "true"}".replace("\t", " ")
+    }
+    var got: Map[String, String] = {}
+    var refused = false
+    match ini.open_with(row[0].as_string() ?? "", ini.options(ini.Git)) {
+      ok(doc) -> {
+        for s in doc.sections() {
+          for key in s.keys() {
+            got["{s.name}.{key.lower()}"] = "|{s.all(key).join("|")}".replace("\t", " ")
+          }
+        }
+      }
+      err(_) -> refused = true
+    }
+    assert_eq(refused, row[1].is_null())
+    assert(jsonvalue.from(got).equals(jsonvalue.from(want)), "{line}\n{json.encode(got)}")
+  }
+}
+
+// Java 21: java.util.Properties.
+fn test_java() -> ! {
+  let all = lines("java.txt")
+  for i in 0..all.len() / 2 {
+    let got = parsed(told(parsed(all[i * 2]).as_string() ?? "", ini.options(ini.Properties)))
+    if all[i * 2 + 1] == "refused" {
+      assert(got.is_string(), "{all[i * 2]}\n{got.encode()}")
+      continue
+    }
+    // Java has a key without a name for a file that ends right after a `\` and the
+    // end of its line.
+    let want = parsed(all[i * 2 + 1])
+    let nameless = (want.get("") ?? jsonvalue.Null).as_string() ?? "?"
+    let same = got.equals(want) or (nameless == "" and got.equals(want.without("")))
+    assert(same, "{all[i * 2]}\n{all[i * 2 + 1]}\n{got.encode()}")
+  }
+}
+
+// What PHP takes in silence, and is said here.
+fn test_what_php_leaves_out() {
+  assert_fails(ini.open_with("a = 1\nb = \"x\nc = 3\n", ini.options(ini.Php)), "line 2, column 5: the quotes that open here aren't closed")
+  // With a name given many times over, a small file would make a big one.
+  var o = ini.options(ini.Php)
+  o.names = {"BIG": "x".repeat(1_000)}
+  o.max_inside = 100_000
+  assert_fails(ini.open_with("a = " + "$\{BIG}".repeat(101), o), "more text than `max_inside`")
+  assert_fails(ini.open_with("a = " + "(".repeat(100_000), o), "without quotes")
+  assert_fails(ini.open_with("a = " + "$\{A:-".repeat(100_000), o), "without quotes")
+  assert_fails(ini.open_with("a = " + "~".repeat(100_000), o), "without quotes")
+}

@@ -1,0 +1,53 @@
+/*
+  helping: what several tests use.
+*/
+
+import fs
+import ini
+import jsonvalue
+import math
+
+fn lines(name: String) -> List[String]! {
+  var out: List[String] = []
+  for line in fs.lines("tests/data/{name}") {
+    if line != "" {
+      out.push(line)
+    }
+  }
+  out
+}
+
+fn parsed(text: String) -> jsonvalue.Value {
+  jsonvalue.parse(text) catch e { panic("{e.message}: {text}") }
+}
+
+// The JSON of a file, or what's wrong with it as a text.
+fn told(text: String, o: ini.Options) -> String {
+  match ini.to_json_with(text, o) {
+    ok(json) -> json
+    err(e) -> jsonvalue.string(e.message).encode()
+  }
+}
+
+// A number from 0 up to `n`, not included. It follows `binx test --seed`.
+fn random(n: Int) -> Int {
+  math.random_int(0, n - 1)
+}
+
+fn one_of(all: List[String]) -> String {
+  all[random(all.len())]
+}
+
+// That it's an Invalid whose message says this.
+fn assert_fails[T](got: T!, says: String) {
+  match got {
+    ok(_) -> assert(false, "it didn't fail, and should say: {says}")
+    err(e) -> {
+      let invalid = match e.kind {
+        Invalid -> true
+        _ -> false
+      }
+      assert(invalid and e.message.contains(says), "{e.message}\nshould say: {says}")
+    }
+  }
+}

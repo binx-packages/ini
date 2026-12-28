@@ -1,0 +1,6 @@
+{
+  "name": "ini_examples",
+  "dependencies": {
+    "ini": ".."
+  }
+}

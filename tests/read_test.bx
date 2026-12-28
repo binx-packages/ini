@@ -1,0 +1,261 @@
+/*
+  read_test: a file as a type of your own, and what's said when it can't be.
+*/
+
+import helping.{assert_fails}
+import ini
+import json
+import time
+
+type Tls {
+  cert: String = ""
+  on: Bool = false
+}
+
+enum Level {
+  Info = "info"
+  Quiet = "0"
+}
+
+type Database {
+  host: String
+  port: Int = 5432
+  rate: Float = 1.5
+  price: Decimal = 0.0
+  tags: List[String] = []
+  ports: List[Int] = []
+  since: time.Time? = none
+  limits: Map[String, Int] = {}
+  tls: Tls? = none
+}
+
+type Settings {
+  city: String = "Montreal"
+  version: String = ""
+  debug: Bool = false
+  level: Level = Info
+  most: Int? = none
+  database: Database? = none
+}
+
+let FILE = "; about us\ncity = Québec\nversion = 1.10\ndebug = yes\nlevel = 0\nmost =\n\n[database]\nhost = 127001\nport = 0099\nrate = 2\nprice = 19.90\ntags = a, 5, true\nports = 1,2 , 3\nsince = 2026-12-28T09:30:00-05:00\n\n[database.limits]\ndisk = 5\nmemory = 0x10\n\n[database.tls]\ncert = /etc/a.pem\non = 1\n"
+
+fn test_fills_a_type() -> ! {
+  let s: Settings = ini.read(FILE)
+  let want = '{"city":"Québec","version":"1.10","debug":true,"level":"0","most":null,"database":{"host":"127001","port":99,"rate":2.0,"price":19.90,"tags":["a","5","true"],"ports":[1,2,3],"since":"2026-12-28T09:30:00-05:00","limits":{"disk":5,"memory":16},"tls":{"cert":"/etc/a.pem","on":true}}}'
+  assert_eq(json.encode(s), want)
+
+  // All the ways to ask for it.
+  let b: Settings = ini.decode(FILE)
+  let c: Settings = ini.decode_with(FILE, ini.Options(known_keys: true))
+  let d: Settings = ini.open(FILE)?.decode()
+  let e: Database = ini.open(FILE)?.section("database").decode()
+  assert_eq([json.encode(b), json.encode(c), json.encode(d)], [want, want, want])
+  assert_eq(e.host, "127001")
+  let nothing: Settings = ini.read("")
+  assert_eq(nothing.city, "Montreal")
+}
+
+fn test_fills_over_another() -> ! {
+  let base = Settings(city: "Laval", most: 5, database: Database(host: "db", tls: Tls("a.pem", true)))
+  let s: Settings = ini.read_over(base, "debug = on\n[database]\nport = 1\n[database.tls]\non = no\n")
+  assert_eq("{s.city} {s.debug} {s.most ?? 0}", "Laval true 5")
+  let db = s.database ?? Database("")
+  let tls = db.tls ?? Tls()
+  assert_eq("{db.host} {db.port} {tls.cert} {tls.on}", "db 1 a.pem false")
+}
+
+type Peer {
+  name: String
+  allowed: List[String] = []
+}
+
+type Network {
+  peer: List[Peer] = []
+}
+
+// Sections with the same name, as WireGuard has them.
+fn test_lists_of_sections() -> ! {
+  let text = "[peer]\nname = one\nallowed = 10.0.0.1\nallowed = 10.0.0.2\n[peer]\nname = 2\n[peer]\nname = first\nname = last\n"
+  let n: Network = ini.read(text)
+  assert_eq(json.encode(n), '{"peer":[{"name":"one","allowed":["10.0.0.2"]},{"name":"2","allowed":[]},{"name":"last","allowed":[]}]}')
+  let all: Network = ini.read_with(text.replace("name = first\n", ""), ini.Options(twice: ini.AllCount))
+  assert_eq(json.encode(all.peer[0]), '{"name":"one","allowed":["10.0.0.1","10.0.0.2"]}')
+
+  let one: Network = ini.read("[peer]\nname = one\n")
+  assert_eq(one.peer.len(), 1)
+  let peers = ini.open(text)?.sections_called("peer")
+  let second: Peer = peers[1].decode()
+  assert_eq("{peers.len()} {second.name}", "3 2")
+}
+
+type Odd {
+  max_size: Int = 0
+  kind: String = ""
+}
+
+fn test_names() -> ! {
+  let o: Odd = ini.read_with("max-size = 5\ntype = x\n", ini.Options(dashes: true, rename: {"type": "kind"}))
+  assert_eq("{o.max_size} {o.kind}", "5 x")
+  let i: Odd = ini.read_with("MAX_SIZE = 6\nKind = y\n", ini.Options(any_case_keys: true))
+  assert_eq("{i.max_size} {i.kind}", "6 y")
+  let j: Network = ini.read_with("[PEER]\nname = x\n", ini.Options(any_case_sections: true))
+  assert_eq(j.peer.len(), 1)
+}
+
+type Server {
+  port: Int
+  hosts: List[String] = []
+}
+
+type App {
+  name: String = ""
+  server: Server
+  servers: Map[String, Server] = {}
+}
+
+// The keys of .properties by the parts of their names.
+fn test_properties() -> ! {
+  let o = ini.options(ini.Properties)
+  let a: App = ini.read_with("name=x\nserver.port=80\nserver.hosts=a,b\nservers.one.port 1\nservers.two.port:2\nserver.port = 81", o)
+  assert_eq(json.encode(a), '{"name":"x","server":{"port":81,"hosts":["a","b"]},"servers":{"one":{"port":1,"hosts":[]},"two":{"port":2,"hosts":[]}}}')
+
+  // A value that has others below it, before or after them, doesn't matter to the rest.
+  for text in ["a = 1\na.b = 2\na = 3\nserver.port = 5", "a.b = 2\na = 1\na = 3\nserver.port = 5"] {
+    let b: App = ini.read_with(text, o)
+    assert_eq(b.server.port, 5)
+  }
+  var all = o
+  all.twice = ini.AllCount
+  let c: App = ini.read_with("server.port=1\nserver.hosts = a\nserver.hosts = b,c", all)
+  assert_eq(c.server.hosts, ["a", "b,c"])
+  all.twice = ini.FirstCounts
+  let d: App = ini.read_with("server.port=1\nserver.port = 2", all)
+  assert_eq(d.server.port, 1)
+  // As a tree, the names stay whole.
+  assert_eq(ini.to_json_with("server.port=80", o), '{"server.port":"80"}')
+}
+
+type Php {
+  list: List[Int] = []
+  named: Map[String, String] = {}
+  open: Bool = true
+  closed: Bool = true
+  nothing: Int? = none
+  text: String = ""
+}
+
+fn test_php_and_git() -> ! {
+  let text = "list[] = 5\nlist[] = 6\nnamed[a] = x\nnamed[b] = 7\nopen = on\nclosed = off\nnothing = null\ntext = 1.10\n"
+  for dialect in [ini.Php, ini.PhpTyped] {
+    let p: Php = ini.read_with(text, ini.options(dialect))
+    assert_eq(json.encode(p), '{"list":[5,6],"named":{"a":"x","b":"7"},"open":true,"closed":false,"nothing":null,"text":"1.10"}')
+  }
+  // Keys that are numbers make a list when one is wanted.
+  let p: Php = ini.read_with("list[3] = 1\nlist[1] = 2\nlist[3] = 9", ini.options(ini.Php))
+  assert_eq(p.list, [9, 2])
+  // What goes in place of the other.
+  assert_eq(ini.to_json_with("a = 1\na[] = 2\nb[] = 1\nb = 2\nc[] = 1\nc[5] = 2\nc[] = 3", ini.options(ini.Php)), '{"a":["2"],"b":"2","c":{"0":"1","5":"2","6":"3"}}')
+
+  let g: Config = ini.read_with("[core]\n\tbigFileThreshold = 8k\n\tbare\n[remote \"origin.x\"]\n\turl = a\n[remote \"b\"]\n", ini.options(ini.Git))
+  assert_eq(json.encode(g), '{"core":{"bigfilethreshold":8192,"bare":true},"remote":{"origin.x":{"url":"a"},"b":{"url":""}}}')
+}
+
+type Core {
+  bigfilethreshold: Int = 0
+  bare: Bool = false
+}
+
+type Remote {
+  url: String = ""
+}
+
+type Config {
+  core: Core
+  remote: Map[String, Remote] = {}
+}
+
+// ================================================================ what's wrong
+
+private fn wrong(text: String, o: ini.Options) -> String {
+  let got: Settings! = ini.read_with(text, o)
+  match got {
+    ok(_) -> "nothing"
+    err(e) -> ini.explain(text, e)
+  }
+}
+
+fn test_says_what_is_wrong() {
+  let o = ini.Options()
+  assert_eq(wrong("debug = maybe\n[database]\nport = 80a\nports = 1, x\n", o), "line 1, column 9: `debug` must be yes or no (`true`, `on`, `1`, `false`, `off`, `0` too), and it is `maybe`\n  |\n1 | debug = maybe\n  |         ^\n\nline 2, column 2: `database` needs the key `host`\n  |\n2 | [database]\n  |  ^\n\nline 3, column 8: `database.port` must be a whole number, and it is `80a`\n  |\n3 | port = 80a\n  |        ^\n\nline 4, column 9: `database.ports.1` must be a whole number, and it is `x`\n  |\n4 | ports = 1, x\n  |         ^")
+  assert(wrong("[database]\nhots = a", o).contains("`database` needs the key `host`, and has `hots`: is it misspelled?"), wrong("[database]\nhots = a", o))
+  assert(wrong("database = 5", o).contains("line 1, column 12: `database` must be a section, and it is `5`"), wrong("database = 5", o))
+  assert(wrong("level = high", o).contains("`level` must be one of info, 0, and it is `high`"), wrong("level = high", o))
+  assert(wrong("[city]", o).contains("`city` must be a text, and it is a section"), wrong("[city]", o))
+  assert(wrong("[database]\nhost = a\nsince = soon", o).contains("must be a date and time, like"), "")
+  assert(wrong("[database]\nhost = a\nport =", o).contains("`database.port` needs a value, and it is empty"), wrong("[database]\nhost = a\nport =", o))
+  assert(wrong("debug = \"\"\"a\nb\"\"\"", o).contains("and it is a longer text"), "")
+  assert(wrong("a = 1\na = 2", ini.Options(twice: ini.Refused)).contains("line 2, column 1: the key `a` is here a second time in its section"), "")
+  assert(wrong("city = a\ncity = b", ini.Options(twice: ini.AllCount)).contains("`city` must be a text, and it is a list"), wrong("city = a\ncity = b", ini.Options(twice: ini.AllCount)))
+
+  // Only the first ones, when asked.
+  let few = wrong("debug = maybe\nmost = x\nlevel = y", ini.Options(max_faults: 1))
+  assert(few.contains("`debug`") and not few.contains("`most`"), few)
+  let got: Settings! = ini.read_with("debug = maybe\nmost = x\nlevel = y", ini.Options(max_faults: 0))
+  assert_fails(got, "\nand there are others")
+}
+
+fn test_the_fields_of_a_failure() {
+  let got: Settings! = ini.read("debug = maybe\nmost = x")
+  match got {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq("{e.fields["count"] ?? ""} {e.fields["line"] ?? ""} {e.fields["path"] ?? ""} {e.fields["line_2"] ?? ""} {e.fields["column_2"] ?? ""} {e.fields["path_2"] ?? ""}", "2 1 debug 2 8 most")
+  }
+}
+
+fn test_keys_the_type_does_not_have() {
+  let o = ini.Options(known_keys: true)
+  assert_eq(wrong("citi = a", o), "line 1, column 1: nothing takes `citi`: did you mean `city`?\n  |\n1 | citi = a\n  | ^")
+  assert(wrong("x = 5", o).contains("nothing takes `x`: those it takes are city, version, debug, level, most, database"), wrong("x = 5", o))
+  assert(wrong("[database]\nhost = a\n[database.tls]\nonn = 1", o).contains("line 4, column 1: nothing takes `database.tls.onn`: did you mean `on`?"), "")
+  assert(wrong("[databases]\n", o).contains("line 1, column 2: nothing takes `databases`: did you mean `database`?"), "")
+
+  let odd: Odd! = ini.read_with("max-size = 5", o)
+  assert_fails(odd, "`max_size` is one, and the setting `dashes` reads `max-size` as it")
+  let peers: Network! = ini.read_with("[peer]\nname = a\n[peer]\nname = b\nport = 5\n", o)
+  assert_fails(peers, "line 5, column 1: nothing takes `peer.1.port`")
+  // A name too long to be like another.
+  let long: Odd! = ini.read_with("x".repeat(100) + " = 5", o)
+  assert_fails(long, "...`: those it takes are max_size, kind")
+
+  // What the shared section has is for all, also for those that don't take it.
+  var python = ini.options(ini.Python)
+  python.known_keys = true
+  let ok: Map[String, Peer]! = ini.read_with("[DEFAULT]\nname = x\nother = 1\n[a]\n[b]\nname = y\n", python)
+  match ok {
+    ok(all) -> assert_eq("{(all["a"] ?? Peer("")).name} {(all["b"] ?? Peer("")).name}", "x y")
+    err(e) -> assert(false, e.message)
+  }
+}
+
+type Wrong {
+  a: List[List[Int]] = []
+}
+
+fn test_what_no_file_can_fill() {
+  let number: Int! = ini.read("a = 1")
+  assert_fails(number, "doesn't fit its type")
+  let lists: Wrong! = ini.read("a = 1, 2")
+  match lists {
+    ok(w) -> assert_eq(w.a, [[1], [2]])
+    err(e) -> assert(false, e.message)
+  }
+  // Names so long that saying which are wrong would take all the memory.
+  let long = "x".repeat(1_000)
+  var text = "[{long}]\n"
+  for i in 0..200 {
+    text += "a{i} = x\n"
+  }
+  let many: Map[String, Map[String, Int]]! = ini.read_with(text, ini.Options(max_inside: 100_000))
+  assert_fails(many, "its names are too long to say where")
+}

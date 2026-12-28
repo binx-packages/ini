@@ -1,0 +1,353 @@
+/*
+  texts: from the bytes of a file to the names and the values in it, once a
+  reader has said where they are.
+*/
+
+import reading.git
+import reading.marks.{
+  BACKSLASH, Found, HOW_BARE, HOW_ESCAPES, HOW_FEW, HOW_INDENTED, HOW_JOINED, HOW_NAME, HOW_QUOTES, NEW_LINE, QUOTE,
+  RETURN, SECTION, SIZE, WRONG, before_spaces, end_of_line, failure, is_space, past_spaces, problem
+}
+import reading.options.{Options}
+import reading.php
+import reading.properties
+import reading.usual
+
+// ================================================================ escapes
+
+private fn hex(c: Int) -> Int {
+  let low = c | 32
+  c >= 48 and c <= 57 ? c - 48 : low >= 97 and low <= 102 ? low - 87 : -1
+}
+
+// The four digits after a `\u`; -1 when they aren't.
+private fn four(text: String, from: Int, to: Int) -> Int {
+  var n = 0
+  for i in from..from + 4 {
+    let digit = i < to ? hex(text.byte(i)) : -1
+    if digit < 0 {
+      return -1
+    }
+    n = n * 16 + digit
+  }
+  n
+}
+
+// A character by its number, as UTF-8.
+private fn utf8(code: Int) -> Bytes {
+  let last = 0x80 | (code & 0x3F)
+  let third = 0x80 | ((code >> 6) & 0x3F)
+  var out: List[Byte] = [0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F), third, last]
+  if code < 0x80 {
+    out = [code]
+  } else if code < 0x800 {
+    out = [0xC0 | (code >> 6), last]
+  } else if code < 0x10000 {
+    out = [0xE0 | (code >> 12), third, last]
+  }
+  out.to_bytes()
+}
+
+private fn is_letter_or_digit(c: Int) -> Bool {
+  (c >= 48 and c <= 57) or ((c | 32) >= 97 and (c | 32) <= 122)
+}
+
+/*
+  A piece of a file without its escapes. `drops`: a `\` that means nothing isn't
+  kept, as Java has it; without it `\d` stays as it is. `quotes`, for Git: the double
+  quotes go too, and the spaces before the first sign that isn't between them.
+*/
+private fn unescaped(text: String, from: Int, to: Int, drops: Bool, quotes: Bool) -> String {
+  var out: List[Byte] = []
+  var i = from
+  var quoted = false
+  while i < to {
+    let c = text.byte(i)
+    if c != BACKSLASH or i + 1 >= to {
+      quoted = c == QUOTE ? not quoted : quoted
+      let nothing = quotes and (c == QUOTE or (not quoted and out.len() == 0 and is_space(c)))
+      if not nothing {
+        out.push(c)
+      }
+      i++
+      continue
+    }
+
+    let after = text.byte(i + 1)
+    i += 2
+    if after == NEW_LINE or after == RETURN {
+      // The end of a line, and the spaces the next one starts with. Git keeps those.
+      i += after == RETURN and i < to and text.byte(i) == NEW_LINE ? 1 : 0
+      i = quotes ? i : past_spaces(text, i, to)
+      continue
+    }
+    if after == 117 {
+      let code = four(text, i, to)
+      if code >= 0 {
+        // Two halves make one character; half of one alone is no text.
+        let low = code & 0xFC00 == 0xD800 and i + 5 < to and text.byte(i + 4) == BACKSLASH and text.byte(i + 5) == 117 ? four(text, i + 6, to) : 0
+        let whole = low & 0xFC00 == 0xDC00
+        let half = code & 0xF800 == 0xD800
+        out.append(utf8(whole ? 0x10000 + ((code & 0x3FF) << 10) + (low & 0x3FF) : half ? 0xFFFD : code))
+        i += whole ? 10 : 4
+        continue
+      }
+    }
+    let sign = match after {
+      110 -> 10
+      116 -> 9
+      114 -> 13
+      102 -> 12
+      98 -> drops ? 98 : 8
+      _ -> after
+    }
+    if sign == after and is_letter_or_digit(after) and not drops {
+      out.push(BACKSLASH)
+    }
+    out.push(sign)
+  }
+  out.to_bytes().to_string() ?? ""
+}
+
+// Only `\"` and `\\`.
+private fn few(text: String, from: Int, to: Int) -> String {
+  var out: List[Byte] = []
+  var i = from
+  while i < to {
+    let after = i + 1 < to ? text.byte(i + 1) : 0
+    i += text.byte(i) == BACKSLASH and (after == BACKSLASH or after == QUOTE) ? 1 : 0
+    out.push(text.byte(i))
+    i++
+  }
+  out.to_bytes().to_string() ?? ""
+}
+
+// ================================================================ several lines
+
+// Each line but the last ends with a `\`, and the spaces before the others go.
+private fn joined(text: String, from: Int, to: Int) -> String {
+  var parts: List[String] = []
+  var begin = from
+  while true {
+    let end = end_of_line(text, begin)
+    if end >= to {
+      parts.push(text.slice(begin, to))
+      return parts.join("")
+    }
+    parts.push(text.slice(begin, before_spaces(text, begin, end) - 1))
+    begin = past_spaces(text, end + 1, to)
+  }
+}
+
+// The lines further to the right, without those that are comments.
+private fn indented(text: String, from: Int, to: Int, signs: String, flags: Int) -> String {
+  var parts: List[String] = []
+  var begin = from
+  while begin <= to {
+    let end = end_of_line(text, begin)
+    let first = begin == from ? from : past_spaces(text, begin, end)
+    if begin == from or first == end or (signs.byte(text.byte(first) & 127) - 48) & usual.COMMENT == 0 or text.byte(first) > 127 {
+      parts.push(text.slice(first, usual.end_of_value(text, first, end, signs, flags)))
+    }
+    begin = end + 1
+  }
+  parts.join("\n")
+}
+
+// ================================================================ the readers
+
+// Whether a sign is one of these.
+fn has(signs: String, c: Int) -> Bool {
+  for i in 0..signs.len() {
+    if signs.byte(i) == c {
+      return true
+    }
+  }
+  false
+}
+
+// What each sign of ASCII does, for `usual.scan`.
+private fn signs(o: Options) -> String {
+  var out: List[Byte] = []
+  for c in 0..128 {
+    out.push(48 + (has(o.comments, c) ? usual.COMMENT : 0) + (has(o.comments_after, c) ? usual.COMMENT_AFTER : 0) + (has(o.separators, c) ? usual.SEPARATOR : 0))
+  }
+  out.to_bytes().to_string() ?? ""
+}
+
+private fn flags(o: Options) -> Int {
+  let escapes = match o.escapes {
+    Nowhere -> 0
+    OfQuotes -> usual.ESCAPES_FEW
+    InQuotes -> usual.ESCAPES_QUOTES
+    Everywhere -> usual.ESCAPES_ALL
+  }
+  let continued = match o.continued {
+    Never -> 0
+    AfterBackslash -> usual.BY_BACKSLASH
+    WhenIndented -> usual.BY_INDENT
+  }
+  escapes | continued | (o.quotes ? usual.QUOTES : 0) | (o.long_quotes ? usual.LONG_QUOTES : 0) | (o.comment_after_space ? usual.AFTER_SPACE : 0) | (o.bare_keys ? usual.BARE : 0) | (o.skip_wrong_lines ? usual.SKIP_WRONG : 0) | (o.dialect == options.Python ? usual.LAST_BRACKET : 0)
+}
+
+// The name of a section of Git: `remote "origin"` is remote.origin.
+private fn git_section(text: String, from: Int, to: Int, how: Int) -> String {
+  if how & HOW_QUOTES == 0 {
+    return text.slice(from, to).lower()
+  }
+  var i = from
+  while not is_space(text.byte(i)) {
+    i++
+  }
+  let name = text.slice(from, i).lower()
+  let begin = past_spaces(text, i, to) + 1
+  if how & HOW_NAME == 0 {
+    return "{name}.{text.slice(begin, to)}"
+  }
+  // Here a `\` only says that the sign after it is there.
+  var parts: List[String] = []
+  var at = begin
+  i = begin
+  while i < to {
+    if text.byte(i) == BACKSLASH {
+      parts.push(text.slice(at, i))
+      at = i + 1
+      i++
+    }
+    i++
+  }
+  "{name}.{parts.join("")}{text.slice(at, to)}"
+}
+
+fn read(text: String, o: Options) -> Found! {
+  if options.is_php(o) {
+    return php.read(text, o)
+  }
+  for i in 0..o.comments.len() + o.comments_after.len() + o.separators.len() {
+    if (o.comments + o.comments_after + o.separators).byte(i) > 127 {
+      return Invalid("`comments`, `comments_after` and `separators` can only have signs of ASCII")
+    }
+  }
+  let git_file = o.dialect == options.Git
+  let java = o.dialect == options.Properties
+  let table = signs(o)
+  let bits = flags(o)
+  let only_text = o.text_sections.len() == 0 ? "" : "\n{o.text_sections.join("\n")}\n"
+  let items = git_file ? git.scan(text) : java ? properties.scan(text) : usual.scan(text, table, only_text, bits)
+
+  let count = items.len() / SIZE
+  if count > 0 and items[(count - 1) * SIZE] == WRONG {
+    failure(text, items[(count - 1) * SIZE + 1], problem(items[(count - 1) * SIZE + 2]))?
+  }
+  var names: List[String] = []
+  var values: List[String] = []
+  var numbered = 0
+  for i in 0..count {
+    let at = i * SIZE
+    let how = items[at + 7]
+    let name_from = items[at + 3]
+    let name_to = items[at + 4]
+    if items[at] == SECTION {
+      numbered = 0
+      names.push(git_file ? git_section(text, name_from, name_to, how) : text.slice(name_from, name_to))
+      values.push("")
+      continue
+    }
+
+    if how & HOW_NAME != 0 {
+      names.push(unescaped(text, name_from, name_to, true, false))
+    } else if o.numbered_keys and name_to - name_from == 1 and text.byte(name_from) == 45 {
+      numbered++
+      names.push("#{numbered}")
+    } else {
+      names.push(text.slice(name_from, name_to))
+    }
+
+    let from = items[at + 5]
+    let to = items[at + 6]
+    if how == 0 {
+      values.push(text.slice(from, to))
+    } else if how & HOW_BARE != 0 {
+      values.push(java ? "" : "true")
+    } else if how & (HOW_ESCAPES | HOW_QUOTES) != 0 {
+      values.push(how & HOW_FEW != 0 ? few(text, from, to) : unescaped(text, from, to, java, git_file))
+    } else if how & HOW_INDENTED != 0 {
+      values.push(indented(text, from, to, table, bits))
+    } else {
+      values.push(how & HOW_JOINED != 0 ? joined(text, from, to) : text.slice(from, to))
+    }
+  }
+  Found(items, names, values)
+}
+
+// ================================================================ bytes
+
+// The text of bytes that are UTF-8, or UTF-16 with its mark.
+fn text_of(data: Bytes) -> String! {
+  match data.to_string() {
+    some(text) -> return text
+    none -> {}
+  }
+  let first = data.len() > 1 ? data.byte(0) * 256 + data.byte(1) : 0
+  if first == 0xFFFE or first == 0xFEFF {
+    return of_utf16(data, first == 0xFFFE)
+  }
+
+  // The first byte that can't be there.
+  var i = 0
+  var line = 1
+  while is_text(data.slice(i, after_character(data, i))) {
+    line += data.byte(i) == NEW_LINE ? 1 : 0
+    i = after_character(data, i)
+  }
+  Invalid("line {line}: the byte 0x{data.slice(i, i + 1).hex().upper()} isn't UTF-8: `text_of_latin1` reads ISO-8859-1", {"line": "{line}"})
+}
+
+private fn after_character(data: Bytes, i: Int) -> Int {
+  let c = data.byte(i)
+  let end = i + (c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2)
+  end < data.len() ? end : data.len()
+}
+
+private fn is_text(data: Bytes) -> Bool {
+  match data.to_string() {
+    some(_) -> true
+    none -> false
+  }
+}
+
+private fn of_utf16(data: Bytes, little: Bool) -> String! {
+  if data.len() % 2 == 1 {
+    return Invalid("the text is in UTF-16 and ends in the middle of a character")
+  }
+  var out: List[Byte] = []
+  var i = 2
+  while i < data.len() {
+    let unit = little ? data.byte(i + 1) * 256 + data.byte(i) : data.byte(i) * 256 + data.byte(i + 1)
+    i += 2
+    if unit < 0x80 {
+      out.push(unit)
+      continue
+    }
+    var code = unit
+    if unit & 0xF800 == 0xD800 {
+      let next = i >= data.len() ? 0 : little ? data.byte(i + 1) * 256 + data.byte(i) : data.byte(i) * 256 + data.byte(i + 1)
+      i += next & 0xFC00 == 0xDC00 and unit < 0xDC00 ? 2 : 0
+      code = next & 0xFC00 == 0xDC00 and unit < 0xDC00 ? 0x10000 + ((unit & 0x3FF) << 10) + (next & 0x3FF) : 0xFFFD
+    }
+    out.append(utf8(code))
+  }
+  out.to_bytes().to_string() ?? ""
+}
+
+fn text_of_latin1(data: Bytes) -> String {
+  var out: List[Byte] = []
+  for i in 0..data.len() {
+    if data.byte(i) < 0x80 {
+      out.push(data.byte(i))
+    } else {
+      out.append(utf8(data.byte(i)))
+    }
+  }
+  out.to_bytes().to_string() ?? ""
+}

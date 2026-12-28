@@ -1,0 +1,240 @@
+/*
+  shape: a tree as JSON. Sections are objects, and a key is a text, a number, true,
+  false or a list.
+
+  A file doesn't say which of these a value is. What it looks like is the first
+  guess, and `forms` has the places where the type that's filled wants another
+  one: fill.bx finds them.
+*/
+
+import json
+import reading.file.{family}
+import reading.marks.{KIND_BARE, KIND_NULL}
+import reading.options
+import reading.tree.{OBJECT, Tree, bool_of, field, number_of}
+
+// What to write in one place.
+let AS_IT_LOOKS = 0
+let TEXT = 1
+let NUMBER = 2
+let BOOL = 3
+let LIST = 4
+let NOTHING = 5
+
+// What was written in one place, by its path: "server.port", "hosts.0".
+type Spot {
+  // Its item in the file, or -1.
+  item: Int
+  text: String
+  form: Int
+  // An object or a list, which has no text of its own.
+  many: Bool = false
+}
+
+type Writer {
+  tree: Tree
+  // Whether a value may be something else than a text.
+  guess: Bool
+  forms: Map[String, Int] = {}
+  // Notes down the spots, for when something is wrong.
+  traced: Bool = false
+  // How long all the paths may be together.
+  room: Int = 0
+
+  out: List[String] = []
+  spots: Map[String, Spot] = {}
+
+  private var fn note(self, path: String, spot: Spot) {
+    self.room -= path.len() + 1
+    if self.traced and self.room > 0 {
+      self.spots[path] = spot
+    }
+  }
+
+  private fn below(self, path: String, name: String) -> String {
+    self.traced or self.forms.len() > 0 ? (path == "" ? name : "{path}.{name}") : ""
+  }
+
+  // ================================================================ one value
+
+  private var fn scalar(self, path: String, item: Int, text: String, wanted: Int) {
+    let o = self.tree.file.options
+    let kinds = self.tree.file.found.kinds
+    let kind = kinds.len() > 0 and item >= 0 ? kinds[item] : 0
+    var form = self.forms.len() == 0 ? wanted : self.forms[path] ?? wanted
+    if form == LIST {
+      self.split(path, item, text)
+      return
+    }
+
+    var written = ""
+    if form == NOTHING or (form == AS_IT_LOOKS and kind == KIND_NULL) {
+      written = "null"
+    } else if form == NUMBER or (form == AS_IT_LOOKS and (kind == KIND_BARE or (self.guess and looks_like_a_number(text)))) {
+      written = number_of(text, o) ?? ""
+    }
+    if form == BOOL or (form == AS_IT_LOOKS and written == "" and (kind == KIND_BARE or self.guess) and (text == "true" or text == "false")) {
+      match bool_of(text, o) {
+        some(yes) -> written = "{yes}"
+        none -> {}
+      }
+    }
+    self.out.push(written == "" ? json.encode(text) : written)
+    self.note(path, Spot(item, text, form))
+  }
+
+  // One value that is a list: "a, b, c".
+  private var fn split(self, path: String, item: Int, text: String) {
+    let by = self.tree.file.options.items
+    let parts = text.trim() == "" ? [] : by == "" ? [text] : text.split(by)
+    self.out.push("[")
+    for i in 0..parts.len() {
+      if i > 0 {
+        self.out.push(",")
+      }
+      self.scalar(self.below(path, "{i}"), item, parts[i].trim(), AS_IT_LOOKS)
+    }
+    self.out.push("]")
+    self.note(path, Spot(item, text, LIST, true))
+  }
+
+  private var fn value(self, section: Int, path: String, items: List[Int]) {
+    let f = self.tree.file
+    if options.is_php(f.options) and f.found.names[items[0]].ends_with("]") {
+      self.brackets(path, items)
+      return
+    }
+    if items.len() == 1 {
+      self.scalar(path, items[0], f.value(section, items[0]), AS_IT_LOOKS)
+      return
+    }
+    self.out.push("[")
+    for i in 0..items.len() {
+      if i > 0 {
+        self.out.push(",")
+      }
+      self.scalar(self.below(path, "{i}"), items[i], f.value(section, items[i]), AS_IT_LOOKS)
+    }
+    self.out.push("]")
+    self.note(path, Spot(items[0], "", LIST, true))
+  }
+
+  // `a[] = 1` and `a[x] = 2` of PHP: a list when its keys are 0, 1, 2...
+  private var fn brackets(self, path: String, items: List[Int]) {
+    let f = self.tree.file
+    var keys: List[String] = []
+    var last: Map[String, Int] = {}
+    var next = 0
+    for i in items {
+      let name = f.found.names[i]
+      let inside = name.slice(family(name).len() + 1, name.len() - 1)
+      let number = whole(inside)
+      let key = inside == "" ? "{next}" : inside
+      next = inside == "" ? next + 1 : number >= next ? number + 1 : next
+      if not last.has(key) {
+        keys.push(key)
+      }
+      last[key] = i
+    }
+    var list = true
+    for i in 0..keys.len() {
+      list = list and keys[i] == "{i}"
+    }
+    list = list or (self.forms[path] ?? 0) == LIST
+
+    self.out.push(list ? "[" : "\{")
+    for i in 0..keys.len() {
+      let item = last[keys[i]] ?? 0
+      if i > 0 {
+        self.out.push(",")
+      }
+      if not list {
+        self.out.push("{json.encode(keys[i])}:")
+      }
+      self.scalar(self.below(path, list ? "{i}" : keys[i]), item, f.found.values[item], AS_IT_LOOKS)
+    }
+    self.out.push(list ? "]" : "}")
+    self.note(path, Spot(items[0], "", list ? LIST : AS_IT_LOOKS, true))
+  }
+
+  // ================================================================ sections
+
+  // [peer] several times, as a list with an object for each.
+  private var fn apart(self, path: String, node: Int) {
+    let f = self.tree.file
+    let places = self.tree.items[node]
+    self.out.push("[")
+    for n in 0..places.len() {
+      var names: List[String] = []
+      var known_as: Map[String, Int] = {}
+      var items: List[List[Int]] = []
+      var i = places[n] + 1
+      while i < f.count() and not f.is_section(i) {
+        let raw = f.found.names[i]
+        let name = field(options.is_php(f.options) ? family(raw) : raw, f.options)
+        let known = known_as[name] ?? -1
+        if known < 0 {
+          known_as[name] = names.len()
+          names.push(name)
+          items.push([i])
+        } else if f.options.twice == options.AllCount {
+          items[known].push(i)
+        } else {
+          items[known] = [i]
+        }
+        i++
+      }
+
+      self.out.push(n > 0 ? ",\{" : "\{")
+      let here = self.below(path, "{n}")
+      for k in 0..names.len() {
+        self.out.push("{k > 0 ? "," : ""}{json.encode(names[k])}:")
+        self.value(f.section[places[n]], self.below(here, names[k]), items[k])
+      }
+      self.out.push("}")
+      self.note(here, Spot(places[n], "", AS_IT_LOOKS, true))
+    }
+    self.out.push("]")
+    self.note(path, Spot(places.len() > 0 ? places[0] : -1, "", LIST, true))
+  }
+
+  var fn write(self, node: Int, path: String) {
+    let t = self.tree
+    if t.kinds[node] != OBJECT {
+      self.value(t.sections[node], path, t.items[node])
+      return
+    }
+    if (self.forms[path] ?? AS_IT_LOOKS) == LIST {
+      self.apart(path, node)
+      return
+    }
+    self.out.push("\{")
+    var first = true
+    for child in t.children[node] {
+      self.out.push("{first ? "" : ","}{json.encode(t.keys[child])}:")
+      first = false
+      self.write(child, self.below(path, t.keys[child]))
+    }
+    self.out.push("}")
+    let places = t.items[node]
+    self.note(path, Spot(places.len() > 0 ? places[0] : -1, "", AS_IT_LOOKS, true))
+  }
+}
+
+// The whole number that a text is, as PHP has them for keys; -1 for others.
+private fn whole(text: String) -> Int {
+  let n = text.to_int() ?? -1
+  n >= 0 and "{n}" == text ? n : -1
+}
+
+private fn looks_like_a_number(text: String) -> Bool {
+  let c = text.len() > 0 ? text.byte(0) : 0
+  (c >= 48 and c <= 57) or c == 45 or c == 46 or c == 43
+}
+
+// With nothing but texts, or with what the values look like.
+fn json_of(t: Tree, node: Int, guess: Bool) -> String {
+  var w = Writer(t, guess)
+  w.write(node, "")
+  w.out.join("")
+}

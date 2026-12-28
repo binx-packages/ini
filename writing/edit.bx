@@ -1,0 +1,350 @@
+/*
+  edit: changes in a text that leave the rest of it as it was. Each function gives
+  the new text; ini.bx reads it again and sees that it says what was asked.
+*/
+
+import reading.file.{File}
+import reading.marks.{
+  HOW_BARE, HOW_LONG, NEW_LINE, before_spaces, end_of_line, is_space, past_spaces, start_of
+}
+import reading.options
+import reading.texts.{has}
+import writing.pieces
+import writing.write.{WriteOptions}
+
+// ================================================================ places
+
+fn line_break(text: String) -> String {
+  let end = end_of_line(text, 0)
+  end > 0 and end < text.len() and text.byte(end - 1) == 13 ? "\r\n" : "\n"
+}
+
+fn spliced(text: String, from: Int, to: Int, piece: String) -> String {
+  text.slice(0, from) + piece + text.slice(to, text.len())
+}
+
+// Lines put before the one that starts at `at`. The last line of a file may have no
+// end yet. A value of several lines keeps the ends it has.
+private fn put_lines(text: String, at: Int, lines: String) -> String {
+  let end = line_break(text)
+  let open = at > start_of(text) and text.byte(at - 1) != NEW_LINE
+  spliced(text, at, at, "{open ? end : ""}{lines}{end}")
+}
+
+// Where a value is with its quotes.
+private fn value_from(f: File, i: Int) -> Int {
+  let from = f.mark(i, 5)
+  from - quotes_of(f, i, from - 1)
+}
+
+private fn value_to(f: File, i: Int) -> Int {
+  let to = f.mark(i, 6)
+  options.is_php(f.options) ? before_spaces(f.text, f.mark(i, 5), to) : to + quotes_of(f, i, to)
+}
+
+private fn quotes_of(f: File, i: Int, at: Int) -> Int {
+  let kind = f.mark(i, 7) & HOW_LONG
+  kind == 0 ? 0 : kind == HOW_LONG and f.text.byte(at) == 34 ? 3 : 1
+}
+
+// The start of a line, for something in it.
+private fn line_start(text: String, at: Int) -> Int {
+  var i = at
+  while i > start_of(text) and text.byte(i - 1) != NEW_LINE {
+    i -= 1
+  }
+  i
+}
+
+private fn is_comment(text: String, from: Int, to: Int, o: options.Options) -> Bool {
+  let first = past_spaces(text, from, to)
+  first < to and has(o.comments, text.byte(first))
+}
+
+// Where the comments right above a line start, or the line itself.
+fn above(f: File, line: Int) -> Int {
+  var at = line
+  while at > start_of(f.text) {
+    let before = line_start(f.text, at - 1)
+    if not is_comment(f.text, before, at - 1, f.options) {
+      break
+    }
+    at = before
+  }
+  at
+}
+
+// Where the lines of a section end, without the empty ones and the comments that
+// belong to what follows.
+private fn end_of_section(f: File, section: Int) -> Int {
+  let places = f.places[section]
+  var last = places.len() > 0 ? places[places.len() - 1] : -1
+  if last < 0 and f.keys[0].len() == 0 {
+    // Nothing stands before the first section yet: right before its comments.
+    let at = f.count() == 0 ? f.text.len() : above(f, f.mark(0, 1))
+    return f.text.slice(start_of(f.text), at).trim() == "" and f.count() > 0 ? start_of(f.text) : at
+  }
+  if last < 0 {
+    last = f.keys[0][f.keys[0].len() - 1]
+  }
+  while last + 1 < f.count() and not f.is_section(last + 1) {
+    last++
+  }
+  f.mark(last, 2)
+}
+
+// ================================================================ keys
+
+// What stands before the keys of a section, and between a key and its value.
+type Manner {
+  before: String
+  separator: String
+  // Where the sign stands, when keys are padded to have it under each other.
+  width: Int = 0
+
+  fn separator_for(self, key: String) -> String {
+    self.width > key.len() ? " ".repeat(self.width - key.len()) + self.separator.slice(1, self.separator.len()) : self.separator
+  }
+}
+
+private fn manner(f: File, section: Int, w: WriteOptions) -> Manner {
+  let written = write.Writer(w).separator()
+  for i in f.keys[section] {
+    if f.mark(i, 7) & HOW_BARE == 0 {
+      // From the end of the key's own quotes or brackets.
+      let from = value_from(f, i)
+      var name_to = before_spaces(f.text, f.mark(i, 3), f.mark(i, 4))
+      while name_to < from and not (f.text.byte(name_to) <= 32 or has(f.options.separators, f.text.byte(name_to))) {
+        name_to++
+      }
+      let line = line_start(f.text, f.mark(i, 3))
+      let start = past_spaces(f.text, line, f.mark(i, 3))
+      let before = f.text.byte(start) == 91 ? "" : f.text.slice(line, start)
+      let between = f.text.slice(name_to, from)
+      if between.contains("\n") or between == "" or f.mark(i, 5) == f.mark(i, 6) {
+        return Manner(before, written)
+      }
+      let padding = past_spaces(between, 0, between.len())
+      return padding < 2 or padding == between.len() ? Manner(before, between) : Manner(before, between.slice(padding - 1, between.len()), name_to - start + padding)
+    }
+  }
+  Manner(section == 0 ? "" : " ".repeat(w.indent > 0 ? w.indent : 0), written)
+}
+
+private fn entry(f: File, section: Int, key: String, value: pieces.Value, w: WriteOptions) -> String! {
+  let how = manner(f, section, w)
+  match pieces.entry(how.before, key, how.separator_for(key), value, f.options, w.quote_all, w.ascii) {
+    ok(line) -> line
+    // The space between two others may not be enough here.
+    err(_) -> pieces.entry(how.before, key, write.Writer(w).separator(), value, f.options, w.quote_all, w.ascii)
+  }
+}
+
+/*
+  Another value for a key, in its place and with the comment after it. A key that
+  isn't there goes after the others of its section, and a section that isn't there
+  goes at the end.
+*/
+fn set(f: File, section: String, key: String, value: pieces.Value, w: WriteOptions) -> String! {
+  let number = f.numbered(section)
+  let items = number < 0 ? [] : f.items(number, key)
+  if items.len() == 0 {
+    return add(f, section, key, value, w)
+  }
+  let i = items[items.len() - 1]
+  let from = value_from(f, i)
+  let to = value_to(f, i)
+  let bare = f.mark(i, 7) & HOW_BARE != 0
+  let name = f.text.slice(f.mark(i, 1), from)
+  let gap = bare ? write.Writer(w).separator() : from == to and name.ends_with("=") and w.spaces ? " " : ""
+  // The new value is tried on this very line, with the key as it is.
+  let beside = f.text.slice(to, end_of_line(f.text, to))
+  let rest = from == to and beside != "" and not is_space(beside.byte(0)) ? "  " + beside : beside
+  for quoted in [w.quote_all, true] {
+    for way in pieces.ways(value, f.options, quoted, w.ascii) {
+      if pieces.reads_as(name + gap + way + rest, key, value, f.options) {
+        return spliced(f.text, from, end_of_line(f.text, to), gap + way + rest)
+      }
+    }
+  }
+  // Else with a line of its own, where the failure says why.
+  let line = entry(f, number, key, value, w)?
+  spliced(f.text, line_start(f.text, f.mark(i, 3)), end_of_line(f.text, to), line)
+}
+
+// The key once more, after the last one with its name.
+fn add(f: File, section: String, key: String, value: pieces.Value, w: WriteOptions) -> String! {
+  let number = f.numbered(section)
+  if number < 0 {
+    let header = add_section(f, section, w)?
+    let line = pieces.entry(" ".repeat(w.indent > 0 ? w.indent : 0), key, write.Writer(w).separator(), value, f.options, w.quote_all, w.ascii)?
+    return put_lines(header, header.len(), line)
+  }
+  let line = entry(f, number, key, value, w)?
+  let items = f.items(number, key)
+  let all = f.options.twice == options.AllCount and items.len() > 0
+  let at = all ? f.mark(items[items.len() - 1], 2) : end_of_section(f, number)
+  // The first key before all sections, with an empty line after it.
+  let first = number == 0 and f.keys[0].len() == 0 and f.count() > 0 and w.blank_lines
+  let blank = at < f.text.len() and (f.text.byte(at) == NEW_LINE or f.text.byte(at) == 13)
+  put_lines(f.text, at, first and not blank ? line + line_break(f.text) : line)
+}
+
+// Takes pieces out, the last one first.
+private fn without(text: String, pieces: List[List[Int]]) -> String {
+  var all = pieces
+  all.sort_by(fn(p) => p[0])
+  var out: List[String] = []
+  var at = 0
+  for p in all {
+    if p[0] >= at {
+      out.push(text.slice(at, p[0]))
+      at = p[1]
+    }
+  }
+  out.push(text.slice(at, text.len()))
+  out.join("")
+}
+
+// Takes a key away each time it comes, with the comments right above and after it.
+fn remove(f: File, section: Int, key: String) -> String {
+  var pieces: List[List[Int]] = []
+  let id = file.key_id(key, f.options)
+  let list = options.is_php(f.options) and file.family(key) == key
+  for i in f.keys[section] {
+    let name = f.found.names[i]
+    if file.key_id(name, f.options) == id or (list and file.family(name) == key) {
+      // A key on the line of its section leaves that one there.
+      let line = f.mark(i, 1)
+      let alone = line == line_start(f.text, line)
+      pieces.push([alone ? above(f, line) : line, alone ? f.mark(i, 2) : end_of_line(f.text, value_to(f, i))])
+    }
+  }
+  without(f.text, pieces)
+}
+
+fn rename(f: File, section: Int, key: String, name: String, w: WriteOptions) -> String! {
+  var out = f.text
+  let items = f.keys[section]
+  for k in 0..items.len() {
+    // From the end, so that the places before stay right.
+    let i = items[items.len() - 1 - k]
+    if file.key_id(f.found.names[i], f.options) == file.key_id(key, f.options) {
+      let line = pieces.entry("", name, "=", pieces.Value("1", false), f.options, false, w.ascii)?
+      let from = past_spaces(f.text, f.mark(i, 1), f.mark(i, 3) + 1)
+      var to = f.mark(i, 4)
+      to += f.mark(i, 3) > from and from < f.text.len() and f.text.byte(from) == f.text.byte(f.mark(i, 3) - 1) ? 1 : 0
+      out = spliced(out, from, to, line.slice(0, line.len() - 2))
+    }
+  }
+  out
+}
+
+// ================================================================ sections
+
+fn add_section(f: File, name: String, w: WriteOptions) -> String! {
+  let header = pieces.header(name, f.options)?
+  let empty = f.text.trim() == ""
+  let blank = w.blank_lines and not empty and not f.text.ends_with("\n\n") and not f.text.ends_with("\n\r\n")
+  put_lines(f.text, f.text.len(), blank ? line_break(f.text) + header : header)
+}
+
+// Takes a section away with all in it, and those inside it.
+fn remove_section(f: File, name: String) -> String {
+  var pieces: List[List[Int]] = []
+  for i in 0..f.count() {
+    if f.is_section(i) and is_within(f, f.found.names[i], name) {
+      var next = i + 1
+      while next < f.count() and not f.is_section(next) {
+        next++
+      }
+      let end = next < f.count() ? above(f, f.mark(next, 1)) : f.text.len()
+      pieces.push([above(f, f.mark(i, 1)), end])
+    }
+  }
+  without(f.text, pieces)
+}
+
+private fn is_within(f: File, name: String, other: String) -> Bool {
+  let id = file.section_id(name, f.options)
+  let of = file.section_id(other, f.options)
+  let child = f.options.child
+  id == of or (child != "" and id.starts_with(of + child))
+}
+
+// Another name for a section, and for those inside it.
+fn rename_section(f: File, name: String, new: String) -> String! {
+  var out = f.text
+  for k in 0..f.count() {
+    let i = f.count() - 1 - k
+    let own = f.found.names[i]
+    if f.is_section(i) and is_within(f, own, name) {
+      let header = pieces.header(new + own.slice(name.len(), own.len()), f.options)?
+      let from = past_spaces(f.text, f.mark(i, 1), f.text.len())
+      var to = f.mark(i, 4)
+      while f.text.byte(to) != 93 {
+        to++
+      }
+      out = spliced(out, from, to + 1, header)
+    }
+  }
+  out
+}
+
+// ================================================================ comments
+
+private fn bare(line: String) -> String {
+  let text = line.trim()
+  text == "" ? "" : text.slice(1, text.len()).trim()
+}
+
+// The comment after a value or a section, "" for none.
+fn comment(f: File, i: Int) -> String {
+  let end = end_of_line(f.text, after(f, i))
+  let from = past_spaces(f.text, after(f, i), end)
+  from < end and has(f.options.comments_after, f.text.byte(from)) ? bare(f.text.slice(from, end)) : ""
+}
+
+// The one on the lines right above.
+fn comment_above(f: File, i: Int) -> String {
+  let line = line_start(f.text, f.mark(i, 1))
+  var out: List[String] = []
+  var at = above(f, line)
+  while at < line {
+    let end = end_of_line(f.text, at)
+    out.push(bare(f.text.slice(at, end)))
+    at = end + 1
+  }
+  out.join("\n")
+}
+
+// Right after a value, or after the `]` of a section.
+private fn after(f: File, i: Int) -> Int {
+  if not f.is_section(i) {
+    return value_to(f, i)
+  }
+  var to = f.mark(i, 4)
+  while f.text.byte(to) != 93 {
+    to++
+  }
+  to + 1
+}
+
+fn set_comment(f: File, i: Int, comment: String) -> String! {
+  let from = after(f, i)
+  let end = end_of_line(f.text, from)
+  let to = end > from and f.text.byte(end - 1) == 13 ? end - 1 : end
+  let sign = f.options.comments_after == "" ? "" : pieces.comment(comment.replace("\r", "").replace("\n", " "), f.options)
+  if sign == "" and comment != "" {
+    return Invalid("a file of `{f.options.dialect.text()}` has no comments after a value: `set_comment_above` puts one on a line of its own")
+  }
+  spliced(f.text, before_spaces(f.text, f.mark(i, 1), from), to, sign == "" ? "" : "  {sign}")
+}
+
+fn set_comment_above(f: File, i: Int, comment: String) -> String {
+  let line = line_start(f.text, f.mark(i, 1))
+  let margin = f.text.slice(line, past_spaces(f.text, line, f.text.len()))
+  let lines = pieces.comment(comment, f.options)
+  let without = spliced(f.text, above(f, line), line, "")
+  lines == "" ? without : put_lines(without, above(f, line), margin + lines.replace("\n", line_break(f.text) + margin))
+}

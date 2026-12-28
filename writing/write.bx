@@ -1,0 +1,321 @@
+/*
+  write: a whole file from a value. Its texts, numbers and lists come first, and
+  then the values with fields of their own, each as a section.
+*/
+
+import jsonvalue
+import reading.file.{short}
+import reading.options.{Options}
+import writing.pieces.{Value, value_of}
+
+// How a list is written.
+enum Lists {
+  // On one line: hosts = a, b, c
+  Joined = "joined"
+  // A line for each: PHP has `hosts[] = a`.
+  Repeated = "repeated"
+}
+
+// How a value is written.
+type WriteOptions {
+  // How the file will be read: `ini.options(ini.Git)` writes one for Git.
+  rules: Options = Options()
+
+  // Spaces around the `=`.
+  spaces: Bool = true
+  // The `=` of a section under each other.
+  align: Bool = false
+  // An empty line before each section.
+  blank_lines: Bool = true
+  // Spaces before the keys of a section.
+  indent: Int = 0
+  // Lines that end with "\r\n", as Windows has them.
+  crlf: Bool = false
+
+  // Quotes around every text, where the dialect has them.
+  quote_all: Bool = false
+  // Joined unless the dialect is one of PHP.
+  lists: Lists = Joined
+  // For Properties: é as \u00e9.
+  ascii: Bool = false
+
+  // Keys and sections in alphabetical order instead of their own.
+  sort_keys: Bool = false
+  // Comments above keys and sections, by their path: {"server.port": "..."}.
+  comments: Map[String, String] = {}
+  // Leaves out the keys whose value is "" or []. Those that are null are always
+  // left out.
+  skip_empty: Bool = false
+
+  // The field `max_size` is written `max-size`.
+  dashes: Bool = false
+  // Other names for keys: {"kind": "type"}.
+  rename: Map[String, String] = {}
+}
+
+// A key and its value as text, before it's written.
+type Line {
+  path: String
+  key: String
+  value: Value
+}
+
+type Writer {
+  o: WriteOptions
+  out: List[String] = []
+  // The first thing that can't be written.
+  wrong: String = ""
+
+  private var fn fail(self, what: String) {
+    self.wrong = self.wrong == "" ? what : self.wrong
+  }
+
+  private fn name_of(self, field: String) -> String {
+    let other = self.o.rename[field] ?? field
+    self.o.dashes ? other.replace("_", "-") : other
+  }
+
+  private var fn comment(self, path: String, before: String) {
+    let text = pieces.comment(self.o.comments[path] ?? "", self.o.rules)
+    if text != "" {
+      for line in text.split("\n") {
+        self.out.push(before + line)
+      }
+    }
+  }
+
+  fn separator(self) -> String {
+    let sign = self.o.rules.separators.contains("=") ? "=" : self.o.rules.separators.slice(0, 1)
+    self.o.spaces ? " {sign} " : sign
+  }
+
+  // The lines of the keys of one section.
+  fn lines(self, path: String, v: jsonvalue.Value) -> List[Line]! {
+    var out: List[Line] = []
+    let php = options.is_php(self.o.rules)
+    let keys = v.keys()
+    let items = v.items()
+    for i in self.order(keys) {
+      let item = items[i]
+      let here = below(path, keys[i])
+      let name = self.name_of(keys[i])
+      if is_section(item, php and path != "") or item.is_null() {
+        continue
+      }
+      if item.is_object() {
+        // A list with names, which only PHP has.
+        for key in item.keys() {
+          out.push(Line(here, "{name}[{key}]", value_of(item.get(key) ?? jsonvalue.Null)))
+        }
+        continue
+      }
+      if not item.is_array() {
+        if not self.o.skip_empty or value_of(item).text != "" {
+          out.push(Line(here, name, value_of(item)))
+        }
+        continue
+      }
+
+      let list = item.items()
+      if php or self.o.lists == Repeated {
+        for one in list {
+          out.push(Line(here, php ? "{name}[]" : name, value_of(one)))
+        }
+        if list.len() == 0 and not php and not self.o.skip_empty {
+          out.push(Line(here, name, Value("")))
+        }
+        continue
+      }
+      var texts: List[String] = []
+      let by = self.o.rules.items
+      for one in list {
+        let text = value_of(one).text
+        if by == "" or text.contains(by) or text.trim() != text or text == "" {
+          return Invalid("`{short(here)}` can't be on one line with `{by}` between its items, as `{short(text)}` is one of them: use `lists: Repeated`")
+        }
+        texts.push(text)
+      }
+      if texts.len() > 0 or not self.o.skip_empty {
+        out.push(Line(here, name, Value(texts.join(by.trim() == "" ? by : "{by} "))))
+      }
+    }
+    out
+  }
+
+  private fn order(self, keys: List[String]) -> List[Int] {
+    var out: List[Int] = []
+    for i in 0..keys.len() {
+      out.push(i)
+    }
+    if self.o.sort_keys {
+      out.sort_by(fn(i) => keys[i])
+    }
+    out
+  }
+
+  // Lines, all written, or what's wrong with them.
+  var fn put(self, lines: List[Line]!, before: String) {
+    match lines {
+      ok(all) -> self.put_all(all, before)
+      err(e) -> self.fail(e.message)
+    }
+  }
+
+  private var fn put_all(self, lines: List[Line], before: String) {
+    var longest = 0
+    for line in lines {
+      longest = self.o.align and line.key.len() > longest ? line.key.len() : longest
+    }
+    let sign = self.separator()
+    var last = ""
+    for line in lines {
+      if line.path != last {
+        self.comment(line.path, before)
+      }
+      last = line.path
+      let separator = longest > line.key.len() ? " ".repeat(longest - line.key.len()) + sign : sign
+      match pieces.entry(before, line.key, separator, line.value, self.o.rules, self.o.quote_all, self.o.ascii) {
+        ok(written) -> self.out.push(written)
+        err(e) -> {
+          self.fail(e.message)
+          return
+        }
+      }
+    }
+  }
+
+  // A section, and those inside it.
+  private var fn section(self, path: String, name: String, v: jsonvalue.Value, depth: Int) {
+    let rules = self.o.rules
+    let lines = self.lines(path, v)
+    let empty = match lines {
+      ok(all) -> all.len() == 0
+      err(_) -> false
+    }
+    if not empty or not has_sections(v, options.is_php(rules)) or self.o.comments.has(path) {
+      if self.o.blank_lines and self.out.len() > 0 {
+        self.out.push("")
+      }
+      self.comment(path, "")
+      match pieces.header(name, rules) {
+        ok(line) -> self.out.push(line)
+        err(e) -> self.fail(e.message)
+      }
+      self.put(lines, " ".repeat(self.o.indent > 0 ? self.o.indent : 0))
+    }
+    self.sections(path, name, v, depth)
+  }
+
+  var fn sections(self, path: String, name: String, v: jsonvalue.Value, depth: Int) {
+    let rules = self.o.rules
+    let git = rules.dialect == options.Git
+    let deepest = git ? 2 : rules.child == "" ? 1 : rules.max_depth
+    let keys = v.keys()
+    let items = v.items()
+    for i in self.order(keys) {
+      if self.wrong != "" or not is_section(items[i], options.is_php(rules) and path != "") {
+        continue
+      }
+      let here = below(path, keys[i])
+      if depth + 1 > deepest {
+        self.fail("`{short(here)}` has fields of its own, and a file of `{rules.dialect.text()}` has no place for them there")
+        return
+      }
+      let full = name == "" ? self.name_of(keys[i]) : name + (git ? "." : rules.child) + self.name_of(keys[i])
+      for one in items[i].is_array() ? items[i].items() : [items[i]] {
+        if not one.is_object() {
+          self.fail("`{short(here)}` has lists inside a list, and there's no way to write them")
+          return
+        }
+        self.section(here, full, one, depth + 1)
+      }
+    }
+  }
+
+  // All of a file for Java, where `server.port` is a key.
+  var fn paths(self, path: String, name: String, v: jsonvalue.Value) {
+    let keys = v.keys()
+    let items = v.items()
+    match self.lines(path, v) {
+      ok(lines) -> {
+        var named: List[Line] = []
+        for line in lines {
+          named.push(Line(line.path, below(name, line.key), line.value))
+        }
+        self.put_all(named, "")
+      }
+      err(e) -> self.fail(e.message)
+    }
+    for i in self.order(keys) {
+      let here = below(path, keys[i])
+      if items[i].is_object() {
+        self.paths(here, below(name, self.name_of(keys[i])), items[i])
+      } else if is_section(items[i], false) {
+        self.fail("`{short(here)}` is a list of values with fields, and .properties have no place for them")
+      }
+    }
+  }
+}
+
+private fn below(path: String, name: String) -> String {
+  path == "" ? name : "{path}.{name}"
+}
+
+// Whether a value has to be a section: it has fields, or it's a list of such. A
+// section of PHP can have a list with names, of texts.
+private fn is_section(v: jsonvalue.Value, named_lists: Bool) -> Bool {
+  if v.is_array() {
+    for item in v.items() {
+      if item.is_object() or item.is_array() {
+        return true
+      }
+    }
+    return false
+  }
+  if not v.is_object() {
+    return false
+  }
+  if named_lists {
+    for item in v.items() {
+      if item.is_object() or item.is_array() {
+        return true
+      }
+    }
+    return false
+  }
+  true
+}
+
+private fn has_sections(v: jsonvalue.Value, named_lists: Bool) -> Bool {
+  for item in v.items() {
+    if is_section(item, named_lists) {
+      return true
+    }
+  }
+  false
+}
+
+fn write(v: jsonvalue.Value, o: WriteOptions) -> String! {
+  if not v.is_object() {
+    return Invalid("only a value with fields can be a file, and this is {v.kind()}")
+  }
+  var w = Writer(o)
+  if o.rules.dialect == options.Properties {
+    w.paths("", "", v)
+  } else {
+    let first = w.lines("", v)
+    if o.rules.needs_section and first.len() > 0 {
+      return Invalid("a file of `{o.rules.dialect.text()}` has no keys before its first section, as `{short(first[0].path)}` would be")
+    }
+    w.put(first, "")
+    w.sections("", "", v, 0)
+  }
+  if w.wrong != "" {
+    return Invalid(w.wrong)
+  }
+  if w.out.len() == 0 {
+    return ""
+  }
+  let text = w.out.join("\n") + "\n"
+  o.crlf ? text.replace("\n", "\r\n") : text
+}

@@ -1,0 +1,250 @@
+/*
+  open_test: the rules of the usual files, and what's asked of an open one.
+*/
+
+import helping.{assert_fails, told}
+import ini
+import process
+import time
+
+let FILE = "; first\n# second\nname = app\n\n[server]   ; the main one\nhost = \"a;b\"  # beside\n; above\n;  the port\nport: 8_0\nport = 0x1F\nempty=\n\n[server.tls]\ncert = 'a \"b\"'\non = Yes\n[ list ]\nitems = a, b,, c\nwhen = 2026-12-28\nprice = 19.90\n"
+
+fn test_the_usual_rules() {
+  let o = ini.Options()
+  let cases = {
+    "a = b ; c": '{"a":"b"}',
+    "a = b;c": '{"a":"b;c"}',
+    "a = ;c": '{"a":""}',
+    "a = \"b\" x": '{"a":"\\"b\\" x"}',
+    "a = \"b": '{"a":"\\"b"}',
+    "a = \"b\\\\\\\"c\\d\"": '{"a":"b\\\\\\"c\\\\d"}',
+    "a = 'b\\'": '{"a":"b\\\\"}',
+    "a : b = c": '{"a":"b = c"}',
+    "\"a = b\" = c\n'd'=e\n\"f\" g = h": '{"a = b":"c","d":"e","\\"f\\" g":"h"}',
+    "a = `x\ny`": '{"a":"x\\ny"}',
+    "a = `x\nb = 1": '{"a":"`x","b":"1"}',
+    "a = \"\"\"x \"y\"\nz\"\"\" ; c\nb=1": '{"a":"x \\"y\\"\\nz","b":"1"}',
+    "a = \"\"\"x\nb = 1": '"line 1, column 5: the quotes that open here aren\'t closed"',
+    "a = 1\r\nb = 2\r\n": '{"a":"1","b":"2"}',
+    "﻿a = 1": '{"a":"1"}',
+    "[a]\n[a.b]\nx=1\n[a]\ny=2": '{"a":{"y":"2","b":{"x":"1"}}}',
+    "a": '"line 1, column 1: there is no value here, nor what stands before one, like `=`"',
+    "b = 1\n é = 1\n= 5": '"line 3, column 1: the key is missing before this"',
+    "[a": '"line 1, column 1: the name of this section isn\'t closed with a `]`"',
+    "[a] é b": '"line 1, column 5: only a comment can follow the name of a section on its line"',
+    "[a]\nb=1\n[a.b]": '"line 2, column 1: `b` is a value here, and there is a section with this name"',
+  }
+  for text in cases.keys() {
+    assert_eq(told(text, o), cases[text] ?? "")
+  }
+  assert(ini.valid("a=1", o) and not ini.valid("a", o), "")
+}
+
+fn test_each_rule() {
+  let text = "a = 1\\\n  2\nB\n- = x\n- = y\n// z = 1\nc = \"\\u00e9\\n\\q\\/\" \n"
+  var o = ini.Options()
+  o.continued = ini.AfterBackslash
+  o.bare_keys = true
+  o.numbered_keys = true
+  o.escapes = ini.InQuotes
+  assert_eq(told(text, o), '{"a":"12","B":"true","#1":"x","#2":"y","// z":"1","c":"é\\n\\\\q/"}')
+  o.escapes = ini.Everywhere
+  assert_eq(told("a = x\\n\\;y ; c\nb = 1\\\n 2\nc = \\\\\nd = \\u0041\\u12 \\ud83d\\ude00\\ud83dx", o), '{"a":"x\\n;y","b":"12","c":"\\\\","d":"A\\\\u12 😀�x"}')
+  o.escapes = ini.Nowhere
+  o.quotes = false
+  o.long_quotes = false
+  assert_eq(told("a = \"x\\\"\nb = \"\"\"y\"\"\"\nc = `z`", o), '{"a":"\\"x\\\\\\"","b":"\\"\\"\\"y\\"\\"\\"","c":"`z`"}')
+
+  var s = ini.Options()
+  s.skip_wrong_lines = true
+  assert_eq(told("a = 1\nwrong\n= 2\n[x\nb = 2\n", s), '{"a":"1","b":"2"}')
+  s.separators = "|"
+  s.comments = "/"
+  s.comments_after = "/"
+  s.comment_after_space = false
+  assert_eq(told("a = 1 | 2 / c\n/ c\n; d | 3/\n", s), '{"a = 1":"2","; d":"3"}')
+
+  var bare = ini.Options()
+  bare.bare_keys = true
+  assert_eq(told("a ; c\n\"b c\"\n\"d\" x\n", bare), '{"a":"true","b c":"true","\\"d\\" x":"true"}')
+
+  var t = ini.Options()
+  t.twice = ini.FirstCounts
+  t.sections_twice = ini.LastCounts
+  assert_eq(told("a=1\na=2\n[x]\nb=1\n[x]\nc=1\nc=2", t), '{"a":"1","x":{"c":"1"}}')
+  t.twice = ini.AllCount
+  t.sections_twice = ini.FirstCounts
+  assert_eq(told("a=1\na=2\n[x]\nb=1\n[x]\nc=1\nc=2", t), '{"a":["1","2"],"x":{"b":"1"}}')
+  t.sections_twice = ini.Refused
+  assert(told("[x]\n[y]\n [x]", t).contains("line 3, column 3: the section `x` is here a second time"), told("[x]\n[y]\n [x]", t))
+  t.needs_section = true
+  assert(told("a = 1", t).contains("the key `a` is in no section"), "")
+  t.any_case_sections = true
+  assert(told("[x]\n[X]", t).contains("a second time"), "")
+}
+
+fn test_sections_that_are_text() -> ! {
+  var o = ini.Options()
+  o.text_sections = ["notes", "more"]
+  let doc = ini.open_with("a=1\n[notes]\nno = key\n; and no comment\n[b]\nc=1\n[more]\nx\n[notes]\nlast", o)?
+  assert_eq(doc.section("notes").lines(), "no = key\n; and no comment\nlast")
+  assert_eq(doc.section("notes").keys(), [])
+  assert_eq(doc.section("b").get("c") ?? "", "1")
+  assert_eq(doc.section("no").lines(), "")
+  assert_eq(doc.sections_called("notes")[0].lines(), "no = key\n; and no comment\n")
+}
+
+fn test_asks() -> ! {
+  let doc = ini.open(FILE)?
+  assert_eq(doc.text(), FILE)
+  assert_eq(doc.keys(), ["name"])
+  assert_eq("{doc.get("name") ?? ""} {doc.has("name")} {doc.has("x")} {doc.all("name").join("")}", "app true false app")
+  let server = doc.section("server")
+  assert_eq("{server.exists()} {server.name} {server.line()} {server.comment()}|{server.comment_above()}", "true server 5 the main one|")
+  assert_eq(server.keys(), ["host", "port", "empty"])
+  assert_eq(server.all("port"), ["8_0", "0x1F"])
+  assert_eq(server.get("empty") ?? "?", "")
+
+  let port = server.key("port")
+  assert_eq("{port.name} {port.exists()} {port.text() ?? ""} {port.int() ?? 0} {port.line()} {port.column()} {port.source()}", "port true 0x1F 31 10 8 port = 0x1F")
+  assert_eq(server.key("host").comment(), "beside")
+  assert_eq(doc.key("name").comment_above(), "first\nsecond")
+  let firsts = ini.Options(twice: ini.FirstCounts)
+  assert_eq(ini.open_with(FILE, firsts)?.section("server").get("port") ?? "", "8_0")
+  assert_eq(ini.open_with(FILE, firsts)?.sections_called("server")[0].get("port") ?? "", "8_0")
+  let first = doc.sections_called("server")[0]
+  assert_eq("{first.get("port") ?? ""} {first.keys().len()} {first.line()} {first.has("x")}", "0x1F 3 5 false")
+
+  let no_time = match doc.key("nope").time() {
+    some(_) -> "a time"
+    none -> "none"
+  }
+  assert_eq(no_time, "none")
+  let list = doc.section("list")
+  assert_eq(list.key("items").list(","), ["a", "b", "", "c"])
+  assert_eq(list.key("items").list(""), ["a, b,, c"])
+  assert_eq(list.key("nope").list(","), [])
+  assert_eq("{list.key("price").decimal() ?? 0.0} {list.key("price").float() ?? 0.0} {list.key("price").int() ?? -1}", "19.90 19.9 -1")
+  assert_eq((list.key("when").time() ?? time_zero()).year(), 2026)
+  let never = match list.key("price").time() {
+    some(_) -> "a time"
+    none -> "none"
+  }
+  assert_eq(never, "none")
+  assert_eq("{doc.section("server.tls").key("on").bool() ?? false} {list.key("price").bool() ?? true}", "true true")
+
+  // What isn't there.
+  let gone = doc.section("gone")
+  let key = gone.key("x")
+  assert_eq("{gone.exists()} {gone.keys().len()} {gone.line()} {gone.comment()}{gone.comment_above()} {key.exists()} {key.line()} {key.column()} {key.source()}{key.comment()}{key.comment_above()}", "false 0 0  false 0 0 ")
+  assert_eq("{key.int() ?? 0} {key.bool() ?? false} {gone.get("x") ?? "none"}", "0 false none")
+  let any: Map[String, String]! = gone.decode()
+  match any {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.message, "there is no section `gone`")
+  }
+  var names: List[String] = []
+  for s in doc.sections() {
+    names.push(s.name)
+  }
+  assert_eq(names, ["server", "server.tls", "list"])
+  assert_eq(doc.sections_called("").len(), 0)
+}
+
+fn time_zero() -> time.Time {
+  time.from_unix(0)
+}
+
+fn test_numbers() {
+  let cases = {
+    "5": "5", "+5": "5", "-007": "-7", "0": "0", "00": "0", "1.50": "1.5", ".5": "0.5", "5.": "5.0", "-1e3": "-1000.0", "1E+2": "100.0", "1.5e-1": "0.15",
+    "0xfF": "255", "-0x10": "-16", "0x": "-", "0xg": "-", "": "-", ".": "-", "-": "-", "--5": "-", "5x": "-", "1e": "-", "1e+": "-", "5.e1": "-", "1.2.3": "-", "nan": "-", "8k": "-", " 5 ": "5",
+  }
+  for text in cases.keys() {
+    let doc = ini.open("a = \"{text}\"") catch e { panic(e.message) }
+    let n = doc.key("a")
+    let int = n.int()
+    let said = match int {
+      some(i) -> "{i}"
+      none -> match n.float() {
+        some(f) -> "{f}"
+        none -> "-"
+      }
+    }
+    assert_eq("{text}: {said}", "{text}: {cases[text] ?? ""}")
+  }
+  let git = ini.open_with("[a]\nb = 2k\nc = 3M\nd = 1g\ne = k\nf = 99999999999k", ini.options(ini.Git)) catch e { panic(e.message) }
+  var all: List[Int] = []
+  for key in git.section("a").keys() {
+    all.push(git.section("a").key(key).int() ?? -1)
+  }
+  assert_eq(all, [2048, 3145728, 1073741824, -1, -1])
+}
+
+fn test_durations() {
+  let cases = {
+    "90s": 90_000, "1h30m": 5_400_000, "1.5s": 1_500, "250ms": 250, "2d": 172_800_000, "0s": 0, "1.0009s": 1_000, "0.1234567890123s": 123,
+    "": -1, "5": -1, "s": -1, "1hs": -1, "1.s": -1, ".5s": -1, "5x": -1, "-5s": -1, "1h 5m": -1, "1000000d": 86_400_000_000_000, "1000001d": -1, "999999999999999999999999d": -1, "1000000d1ms": -1, "é": -1, "5é": -1,
+  }
+  for text in cases.keys() {
+    let doc = ini.open("a = {text}") catch e { panic(e.message) }
+    assert_eq("{text} {doc.key("a").ms() ?? -1}", "{text} {cases[text] ?? 0}")
+  }
+}
+
+fn test_values_from_other_sections() -> ! {
+  var o = ini.Options()
+  o.inherits = true
+  o.shared_section = "all"
+  let doc = ini.open_with("top = 0\n[all]\nx = 1\ny = 1\n[a]\nx = 2\n[a.b.c]\nz = 3\n", o)?
+  let c = doc.section("a.b.c")
+  assert_eq("{c.get("x") ?? ""} {c.get("y") ?? ""} {c.get("z") ?? ""} {c.get("top") ?? "none"} {c.keys().join("")}", "2 1 3 none z")
+  assert_eq(doc.value()?.encode(), '{"top":"0","all":{"x":"1","y":"1"},"a":{"x":"2","y":"1","b":{"c":{"z":"3","x":"2","y":"1"}}}}')
+  assert_eq(doc.section("b").get("x") ?? "none", "none")
+}
+
+private fn bytes(all: List[Int]) -> Bytes {
+  Bytes.from_list(all) ?? "".to_bytes()
+}
+
+fn test_bytes() -> ! {
+  assert_eq(ini.text_of("é = 1".to_bytes()), "é = 1")
+  assert_eq(ini.text_of(bytes([0xFF, 0xFE, 0xE9, 0, 0x3D, 0, 0x3D, 0xD8, 0, 0xDE, 0, 0xD8])), "é=😀�")
+  assert_eq(ini.text_of(bytes([0xFE, 0xFF, 0, 0x61, 0x65, 0xE5, 0xD8, 0x3D, 0xDE, 0, 0xDC, 0])), "a日😀�")
+  assert_fails(ini.text_of(bytes([0xFF, 0xFE, 0])), "in the middle of a character")
+  assert_fails(ini.text_of(bytes([0x61, 10, 0xC3, 0xA9, 0xE6, 0x97, 0xA5, 0xF0, 0x9F, 0x98, 0x80, 10, 0xE9, 0x20])), "line 3: the byte 0xE9 isn't UTF-8")
+  assert_eq(ini.text_of_latin1(bytes([0x61, 0xE9])), "aé")
+}
+
+fn test_limits() {
+  assert_eq(ini.to_json("a = 1") catch "", '{"a":"1"}')
+  assert_fails(ini.open_with("[{"é".repeat(40)}x]\n[{"é".repeat(40)}x]", ini.Options(sections_twice: ini.Refused)), "the section `{"é".repeat(28)}...` is here")
+  assert_fails(ini.parse_with("a = 1", ini.Options(max_size: 4)), "the text has 5 bytes, and `max_size` allows 4")
+  assert(ini.valid("a = 1", ini.Options(max_size: 0)), "")
+  assert_fails(ini.parse("[" + "a.".repeat(40) + "b]"), "is inside too many others: `max_depth` allows 32")
+  let java = ini.options(ini.Properties)
+  let deep: Map[String, String]! = ini.read_with("a.".repeat(40) + "b = 1", java)
+  assert_fails(deep, "has too many parts")
+
+  // Many sections that all have many keys from another one.
+  var text = "[all]\n"
+  for i in 0..1_000 {
+    text += "k{i} = 1\n"
+  }
+  for i in 0..1_000 {
+    text += "[s{i}]\n"
+  }
+  assert_fails(ini.parse_with(text, ini.Options(shared_section: "all", max_inside: 1_000_000)), "the keys that sections have from others are more")
+}
+
+fn test_the_helper_of_these_tests() {
+  let fine: Int! = 5
+  let missing: Int! = NotFound("no key")
+  for got in [fine, missing] {
+    let p = spawn assert_fails(got, "no key")
+    match p.wait() {
+      Crashed(_) -> {}
+      _ -> assert(false)
+    }
+  }
+}

@@ -1,0 +1,220 @@
+/*
+  write_test: values as files, and back.
+*/
+
+import helping.{assert_fails, one_of, parsed, random}
+import ini
+import json
+import jsonvalue
+
+type Tls {
+  cert: String
+  on: Bool = true
+}
+
+type Server {
+  port: Int
+  hosts: List[String] = []
+  tls: Tls? = none
+  #[Sensitive]
+  password: String = "secret"
+}
+
+type Settings {
+  city: String
+  rate: Float = 1.5
+  nothing: Int? = none
+  empty: String = ""
+  server: Server
+  peer: List[Tls] = []
+}
+
+fn settings() -> Settings {
+  Settings("Québec", server: Server(80, ["a", "b"], Tls("x y")), peer: [Tls("one"), Tls("; two", false)])
+}
+
+let WANT = "city = Québec\nrate = 1.5\nempty = \n\n[server]\nport = 80\nhosts = a, b\npassword = [hidden]\n\n[server.tls]\ncert = x y\non = true\n\n[peer]\ncert = one\non = true\n\n[peer]\ncert = \"; two\"\non = false\n"
+
+fn test_writes_a_type() -> ! {
+  assert_eq(ini.encode(settings()), WANT)
+  let back: Settings = ini.read(WANT)
+  assert_eq(json.encode(back.peer), json.encode(settings().peer))
+  assert_eq(ini.write(jsonvalue.parse(json.encode(settings()))?), WANT)
+  assert_eq(ini.from_json('{"a":{"b":"[x]"}}'), "[a]\nb = [x]\n")
+  assert_eq(ini.from_json("\{}"), "")
+  assert_eq(ini.from_json('{"a":{}}'), "[a]\n")
+  assert_fails(ini.from_json("5"), "only a value with fields can be a file, and this is number")
+}
+
+fn test_each_setting() -> ! {
+  let o = ini.WriteOptions(
+    spaces: false,
+    align: true,
+    blank_lines: false,
+    indent: 2,
+    crlf: true,
+    sort_keys: true,
+    comments: {"server": "the server\nof all", "server.port": "its port", "nope": "x"},
+    skip_empty: true,
+    dashes: true,
+    rename: {"max_size": "size"},
+  )
+  let text = ini.encode_with(parsed_type(), o)?
+  assert_eq(text, "name=x\r\n; the server\r\n; of all\r\n[server]\r\n  a-key=1\r\n  size =5\r\n  ; its port\r\n  port =80\r\n")
+  assert_eq(ini.write_with(parsed('{"a":"x","b":[]}'), ini.WriteOptions(quote_all: true)), "a = \"x\"\nb = \"\"\n")
+  assert_eq(ini.write_with(parsed('{"a":["x","y,z"],"b":[]}'), ini.WriteOptions(lists: ini.Repeated)), "a = x\na = y,z\nb = \n")
+  assert_fails(ini.write(parsed('{"a":["x","y,z"]}')), "as `y,z` is one of them: use `lists: Repeated`")
+  assert_eq(ini.write_with(parsed('{"a":[1,2]}'), ini.WriteOptions(rules: ini.Options(items: " "))), "a = 1 2\n")
+  assert_eq(ini.write_with(parsed('{"a":1}'), ini.WriteOptions(rules: ini.Options(separators: ":"))), "a : 1\n")
+  // With other signs and other escapes.
+  let odd = ini.Options(comments: "-", comments_after: "-", comment_after_space: false, escapes: ini.Everywhere, quotes: false, long_quotes: false)
+  assert_eq(ini.write_with(jsonvalue.from({"a": "x\\y\nz", "b": "c"}), ini.WriteOptions(rules: odd)), "a = x\\\\y\\nz\nb = c\n")
+  assert_eq(ini.write_with(parsed('{"a":{"b":null}}'), ini.WriteOptions(rules: ini.options(ini.Php))), "[a]\n")
+  assert_eq(ini.write_with(parsed('{"s":{"a":{"b":null}}}'), ini.WriteOptions(rules: ini.options(ini.Php))), "[s]\na[b] = \"\"\n")
+  for d in [ini.Usual, ini.Properties] {
+    assert_fails(ini.write_with(parsed('{"s":{"a":["x,y"]}}'), ini.WriteOptions(rules: ini.options(d))), "`s.a` can't be on one line")
+  }
+  // PHP tells these apart.
+  let php = ini.write_with(parsed('{"a":5,"b":"5","c":true,"d":"true","e":false}'), ini.WriteOptions(rules: ini.options(ini.PhpTyped)))?
+  assert_eq(php, "a = 5\nb = \"5\"\nc = true\nd = \"true\"\ne = false\n")
+  // Comments for a section with nothing of its own but others inside.
+  assert_eq(ini.write_with(parsed('{"a":{"b":{"c":1}}}'), ini.WriteOptions(comments: {"a": "x"})), "; x\n[a]\n\n[a.b]\nc = 1\n")
+  assert_eq(ini.write(parsed('{"a":{"b":{"c":1}}}')), "[a.b]\nc = 1\n")
+}
+
+type Named {
+  name: String = "x"
+  server: Port = Port()
+}
+
+type Port {
+  port: Int = 80
+  max_size: Int = 5
+  a_key: Int = 1
+  empty: String = ""
+  items: List[Int] = []
+}
+
+fn parsed_type() -> Named {
+  Named()
+}
+
+private fn in_dialect(json: String, d: ini.Dialect) -> String {
+  match ini.write_with(parsed(json), ini.WriteOptions(rules: ini.options(d))) {
+    ok(text) -> text
+    err(e) -> "FAIL {e.message}"
+  }
+}
+
+fn test_each_dialect() {
+  let all = '{"a":"é = 1","s":{"on":true,"n":5,"list":["x","on"],"t":"5 $x"}}'
+  assert_eq(in_dialect(all, ini.Php), "FAIL `on` can't be a key in a file of `php`")
+  assert_eq(in_dialect(all.replace("on\":", "yes1\":"), ini.Php), "a = \"é = 1\"\n\n[s]\nyes1 = true\nn = 5\nlist[] = \"x\"\nlist[] = \"on\"\nt = \"5 $x\"\n")
+  assert_eq(in_dialect('{"s":{"name":{"a":1,"b":"c"},"x":"on"},"t":{"u":{"v":[1]}}}', ini.Php), "FAIL `t.u` has fields of its own, and a file of `php` has no place for them there")
+  assert_eq(in_dialect('{"s":{"name":{"a":1,"b":"c"},"x":"on"}}', ini.PhpTyped), "[s]\nname[a] = 1\nname[b] = \"c\"\nx = \"on\"\n")
+  assert_eq(in_dialect('{"s":{"a":"x\\ny","b":"%"}}', ini.Python), "[s]\na = x\n\ty\nb = %\n")
+  assert_eq(in_dialect('{"a":1}', ini.Python), "FAIL a file of `python` has no keys before its first section, as `a` would be")
+  assert_eq(in_dialect('{"s":{"a":{"b":1}}}', ini.Python), "FAIL `s.a` has fields of its own, and a file of `python` has no place for them there")
+  assert_eq(in_dialect('{"core":{"editor":"a # b","x":"\\t"},"remote":{"o.\\"x":{"url":"u"}}}', ini.Git), "[core]\neditor = \"a # b\"\nx = \"\\t\"\n\n[remote \"o.\\\"x\"]\nurl = u\n")
+  assert_eq(in_dialect('{"a":{"b":{"c":{"d":1}}}}', ini.Git), "FAIL `a.b.c` has fields of its own, and a file of `git` has no place for them there")
+  assert_eq(in_dialect('{"a":"é ","b c":{"d=":" x","#e":"p\\\\q\\n\\r\\t\\f"},"l":[1,2]}', ini.Properties), "a = é \nl = 1, 2\nb\\ c.d\\= = \\ x\nb\\ c.\\#e = p\\\\q\\n\\r\\t\\f\n".replace("\\#e", "#e"))
+  assert_eq(in_dialect('{"a":[{"b":1}]}', ini.Properties), "FAIL `a` is a list of values with fields, and .properties have no place for them")
+  let ascii = ini.WriteOptions(rules: ini.options(ini.Properties), ascii: true, spaces: false)
+  assert_eq(ini.write_with(parsed('{"é":"日😀~"}'), ascii) catch "", "\\u00e9=\\u65e5\\ud83d\\ude00~\n")
+  assert_eq(in_dialect('{"a":[[1]]}', ini.Usual), "FAIL `a` has lists inside a list, and there's no way to write them")
+  assert_eq(in_dialect('{"a":{"b]":{"c":1}}}', ini.Usual), "FAIL `a.b]` can't be the name of a section in a file of `ini`")
+  assert_eq(in_dialect('{"a":{"b":"```\\"\\"\\"\\n"}}', ini.Usual), "FAIL the value of `b` can't be written in a file of `ini`: it would be read as another one")
+}
+
+fn test_depth() {
+  var json = "1"
+  for _ in 0..40 {
+    json = "\{\"a\":{json}}"
+  }
+  assert(in_dialect(json, ini.Usual).contains("has fields of its own"), in_dialect(json, ini.Usual))
+}
+
+// ================================================================ any value, written and read
+
+private fn random_text() -> String {
+  var out = ""
+  for _ in 0..random(5) {
+    out += one_of(["a", "b", " ", "=", ":", ";", "#", "\"", "'", "\\", "\n", "\t", "%", "$", "\{", "}", "[", "]", ",", "é", "日", "5", "on", "null", "`", "&", "|", "~", "!", "(", ")", "\\n", "\r"])
+  }
+  out
+}
+
+fn test_what_is_written_is_read() {
+  for d in [ini.Usual, ini.Php, ini.PhpRaw, ini.PhpTyped, ini.Python, ini.Git, ini.Properties] {
+    var written = 0
+    for _ in 0..400 {
+      var section: Map[String, String] = {}
+      for key in ["one", "two", "three"] {
+        section[key] = random_text()
+      }
+      let all = d == ini.Properties ? jsonvalue.from(section) : jsonvalue.from({"s": section})
+      let o = ini.WriteOptions(rules: ini.options(d), spaces: random(2) == 0, align: random(2) == 0, indent: random(3), crlf: false, quote_all: random(3) == 0, ascii: random(2) == 0)
+      match ini.write_with(all, o) {
+        ok(text) -> {
+          written++
+          let back = ini.parse_with(text, o.rules) catch e { panic("{e.message}\n{text}") }
+          assert(back.equals(all), "{d.text()}\n{all.encode()}\n{text}\n{back.encode()}")
+        }
+        err(e) -> assert(e.message.contains("can't be written in a file of"), e.message)
+      }
+    }
+    let least = d == ini.Properties or d == ini.Php or d == ini.PhpTyped ? 400 : d == ini.Git ? 300 : 40
+    assert(written >= least, "{d.text()} {written}")
+  }
+}
+
+// Keys and names of sections too, which are refused or come back.
+fn test_names_come_back() {
+  for d in [ini.Usual, ini.Php, ini.PhpRaw, ini.PhpTyped, ini.Python, ini.Git, ini.Properties] {
+    for _ in 0..400 {
+      let key = random_text()
+      let name = random_text()
+      let all = d == ini.Properties ? jsonvalue.from({key: "x"}) : jsonvalue.from({name: {key: "x"}})
+      var o = ini.options(d)
+      o.child = ""
+      o.any_case_keys = false
+      match ini.write_with(all, ini.WriteOptions(rules: o)) {
+        ok(text) -> {
+          let back = ini.parse_with(text, o) catch e { panic("{e.message}\n{text}") }
+          let same = back.equals(all) or name == "" or key.contains("[") or key.contains(".") or name.contains(".") or d == ini.Git
+          assert(same, "{d.text()}\n{all.encode()}\n{text}\n{back.encode()}")
+        }
+        err(e) -> assert(e.message.contains("can't be"), e.message)
+      }
+    }
+  }
+}
+
+// Any bytes at all: an answer or a failure, never a crash.
+fn test_any_text() {
+  for _ in 0..3_000 {
+    var text = ""
+    for _ in 0..random(30) {
+      text += random(3) == 0 ? one_of(["\n", "\r\n", "[a]", "[a", "a = ", "a.b=", "\"\"\"", "$\{", "$\{a}", "%(a)s", "\\\n", "\\u", " ", "\0", "a[] ="]) : random_text()
+    }
+    for d in [ini.Usual, ini.Php, ini.PhpRaw, ini.PhpTyped, ini.Python, ini.Git, ini.Properties] {
+      var o = ini.options(d)
+      o.inside = [ini.Nothing, ini.Percent, ini.Dollar][random(3)]
+      match ini.open_with(text, o) {
+        ok(doc) -> {
+          for section in doc.sections() {
+            assert_eq("{section.exists()} {section.line() > 0}", "true true")
+            let _ = "{section.comment()}{section.comment_above()}{section.lines()}"
+            for key in section.keys() {
+              let k = section.key(key)
+              let _ = "{k.source()}{k.comment()}{k.comment_above()}{k.column()}"
+              assert(k.line() > 0 and k.exists(), text)
+            }
+          }
+          let _ = doc.value() catch jsonvalue.Null
+        }
+        err(e) -> assert(e.message.starts_with("line "), e.message)
+      }
+    }
+  }
+}

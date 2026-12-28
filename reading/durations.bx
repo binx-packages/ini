@@ -1,0 +1,59 @@
+/*
+  durations: times like `1h30m`, as Go and many programs write them.
+*/
+
+private fn unit(name: String) -> Int {
+  match name {
+    "ms" -> 1
+    "s" -> 1_000
+    "m" -> 60_000
+    "h" -> 3_600_000
+    "d" -> 86_400_000
+    _ -> 0
+  }
+}
+
+// A million days.
+let MOST = 86_400_000_000_000
+
+private fn is_digit(text: String, i: Int) -> Bool {
+  i < text.len() and text.byte(i) >= 48 and text.byte(i) <= 57
+}
+
+// In milliseconds: `none` when it isn't one, or when it's longer than a million days.
+fn ms(text: String) -> Int? {
+  var sum = 0
+  var i = 0
+  while i < text.len() {
+    let start = i
+    var whole = 0
+    while is_digit(text, i) {
+      whole = whole > MOST ? whole : whole * 10 + text.byte(i) - 48
+      i++
+    }
+    var parts = 0
+    var scale = 1
+    if i > start and i < text.len() and text.byte(i) == 46 and is_digit(text, i + 1) {
+      i++
+      while is_digit(text, i) {
+        // More than nine digits here say nothing in milliseconds.
+        parts = scale < 1_000_000_000 ? parts * 10 + text.byte(i) - 48 : parts
+        scale = scale < 1_000_000_000 ? scale * 10 : scale
+        i++
+      }
+    }
+    let name = i
+    while i < text.len() and text.byte(i) >= 97 and text.byte(i) <= 122 {
+      i++
+    }
+    let size = unit(text.slice(name, i))
+    if name == start or size == 0 or whole > MOST / size {
+      return none
+    }
+    sum += whole * size + parts * size / scale
+    if sum > MOST {
+      return none
+    }
+  }
+  text == "" ? none : sum
+}

@@ -1,0 +1,118 @@
+/*
+  key: one key of a file, and its value as text, as a number, as a list, ...
+*/
+
+import reading.durations
+import reading.file.{File}
+import reading.marks.{NEW_LINE, column_of, line_of}
+import reading.tree
+import time
+import writing.edit
+
+// The door for document.bx: `item` is -1 when it isn't there.
+fn key_of(f: File, name: String, section: Int, item: Int) -> Key {
+  Key(f, name, section, item)
+}
+
+/*
+  One key of a file, that may not be there. Its value is text; the others are `none`
+  when the text isn't what's asked for.
+*/
+type Key {
+  private file: File
+  name: String
+  private section: Int
+  private item: Int
+
+  fn exists(self) -> Bool {
+    self.item >= 0
+  }
+
+  fn text(self) -> String? {
+    self.item < 0 ? none : self.file.value(self.section, self.item)
+  }
+
+  // 8080, -5, 007, 0x1F; and 8k, 2m, 1g for Git.
+  fn int(self) -> Int? {
+    let number = tree.number_of(self.text() ?? "", self.file.options) ?? ""
+    number.to_int()
+  }
+
+  fn float(self) -> Float? {
+    let number = tree.number_of(self.text() ?? "", self.file.options) ?? ""
+    number.to_float()
+  }
+
+  // For money: exactly the digits that are there.
+  fn decimal(self) -> Decimal? {
+    let number = tree.number_of(self.text() ?? "", self.file.options) ?? ""
+    number.to_decimal()
+  }
+
+  // true, yes, on and 1; false, no, off and 0.
+  fn bool(self) -> Bool? {
+    match self.text() {
+      some(text) -> tree.bool_of(text, self.file.options)
+      none -> none
+    }
+  }
+
+  // A time like `90s`, `1h30m`, `1.5s`, `250ms` or `2d`, in milliseconds.
+  fn ms(self) -> Int? {
+    durations.ms(self.text() ?? "")
+  }
+
+  // Any date that `time.parse` reads.
+  fn time(self) -> time.Time? {
+    match self.text() {
+      some(text) -> match time.parse(text) {
+        ok(t) -> t
+        err(_) -> none
+      }
+      none -> none
+    }
+  }
+
+  // "a, b, c", without the spaces around each; `by` is what stands between them.
+  fn list(self, by: String) -> List[String] {
+    var out: List[String] = []
+    let text = self.text() ?? ""
+    for part in text.trim() == "" ? [] : by == "" ? [text] : text.split(by) {
+      out.push(part.trim())
+    }
+    out
+  }
+
+  // The number of its line, from 1; 0 when it isn't there.
+  fn line(self) -> Int {
+    self.item < 0 ? 0 : line_of(self.file.text, self.file.mark(self.item, 3))
+  }
+
+  // Where its value starts on that line, in characters from 1.
+  fn column(self) -> Int {
+    self.item < 0 ? 0 : column_of(self.file.text, self.file.mark(self.item, 5))
+  }
+
+  // Its line as it's written, or its lines.
+  fn source(self) -> String {
+    if self.item < 0 {
+      return ""
+    }
+    let text = self.file.text
+    var to = self.file.mark(self.item, 2)
+    while to > 0 and (text.byte(to - 1) == NEW_LINE or text.byte(to - 1) == 13) {
+      to -= 1
+    }
+    text.slice(self.file.mark(self.item, 1), to)
+  }
+
+  // The comment after its value.
+  fn comment(self) -> String {
+    self.item < 0 ? "" : edit.comment(self.file, self.item)
+  }
+
+  // The comment on the lines right above it.
+  fn comment_above(self) -> String {
+    self.item < 0 ? "" : edit.comment_above(self.file, self.item)
+  }
+}

@@ -1,0 +1,14 @@
+ini, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+reading/php.bx follows the rules of PHP's Zend/zend_ini_scanner.l and
+Zend/zend_ini_parser.y, and was written from what they do. No code of PHP is in
+this product.
+
+Used by the tests only, and made by the programs in tools/compare: what PHP 8.5's
+parse_ini_string gives for random files (tests/data/php.txt), what Python 3.15's
+configparser does (tests/data/python.txt), what Git 2.39's `git config` does
+(tests/data/git.txt), and what Java 21's java.util.Properties does
+(tests/data/java.txt). No code of these is in this product.
