@@ -168,6 +168,19 @@ fn test_what_is_written_is_read() {
   }
 }
 
+// A quote at the end of a line together with an apostrophe: found by a random text,
+// one in thousands. Now PHP's files hold any text.
+fn test_php_takes_every_text() -> ! {
+  for d in [ini.Php, ini.PhpTyped] {
+    for value in ["\"\n'", "\"\r'", "$\{\n'", "\"\n''#", "'\"\n", "\"\n'\\"] {
+      let all = jsonvalue.from({"one": value})
+      let text = ini.write_with(all, ini.WriteOptions(rules: ini.options(d)))
+      assert(ini.parse_with(text, ini.options(d)).equals(all), text)
+    }
+    assert_eq(ini.write_with(jsonvalue.from({"one": "\"\n'"}), ini.WriteOptions(rules: ini.options(d))).trim(), "one = '\"\n'\"'\"")
+  }
+}
+
 // Keys and names of sections too, which are refused or come back.
 fn test_names_come_back() {
   for d in [ini.Usual, ini.Php, ini.PhpRaw, ini.PhpTyped, ini.Python, ini.Git, ini.Properties] {

@@ -177,7 +177,10 @@ fn ways(v: Value, o: Options, quoted: Bool, ascii: Bool) -> List[String] {
     Php, PhpTyped -> {
       let one = "\"{value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
       let number = is_safe(value) and value.byte(0) >= 48 and value.byte(0) <= 57
-      number and not quoted ? [value, one, "'{value}'"] : [one, "'{value}'"]
+      // PHP reads neither a `\"` at the end of a line nor a `$\{` it knows nothing
+      // about, and '...' can't hold a '. In pieces it takes everything.
+      let pieces = in_pieces(value)
+      number and not quoted ? [value, one, "'{value}'", pieces] : [one, "'{value}'", pieces]
     }
     PhpRaw -> quoted ? ["\"{value}\""] : [value, "\"{value}\""]
     _ -> {
@@ -207,6 +210,15 @@ fn ways(v: Value, o: Options, quoted: Bool, ascii: Bool) -> List[String] {
       out
     }
   }
+}
+
+// it's "so" as 'it'"'"'s "so"'. PHP refuses some lines with an empty '' in them.
+private fn in_pieces(value: String) -> String {
+  var out: List[String] = []
+  for part in value.split("'") {
+    out.push(part == "" ? "" : "'{part}'")
+  }
+  out.join("\"'\"")
 }
 
 private fn key_ways(key: String, o: Options, ascii: Bool) -> List[String] {
