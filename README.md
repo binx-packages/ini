@@ -1,6 +1,6 @@
 # ini
 
-Simple settings files for [BinX](https://binx-lang.org): `.ini`, `.cfg`, `.conf`, `.gitconfig`, Java's `.properties`, and the ones that PHP and Python read. It fills your own types, or gives values by name, and it changes a file without touching its comments. In PHP the first part is `parse_ini_string`.
+Simple settings files for [BinX](https://binx-lang.org): `.ini`, `.cfg`, `.conf`, `.gitconfig`, `.properties` and `php.ini`. It fills your own types, or gives values by name, and it changes a file without touching its comments.
 
 ```binx
 import ini
