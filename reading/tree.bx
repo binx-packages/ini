@@ -246,10 +246,16 @@ fn number_of(text: String, o: options.Options) -> String? {
     }
     return "{sign}{n}"
   }
-  if o.dialect == options.Git and "kmg".contains(digits.slice(digits.len() - 1, digits.len()).lower()) {
+  // (By its byte: the last letter may be of several.)
+  let size = match digits.byte(digits.len() - 1) {
+    107, 75 -> 10  // k
+    109, 77 -> 20  // m
+    103, 71 -> 30  // g
+    _ -> 0
+  }
+  if o.dialect == options.Git and size > 0 {
     let n = digits.slice(0, digits.len() - 1).to_int() ?? -1
-    let power = ("kmg".find(digits.slice(digits.len() - 1, digits.len()).lower()) ?? 0) * 10 + 10
-    return n < 0 or n > 0x7FFF_FFFF ? none : "{sign}{n << power}"
+    return n < 0 or n > 0x7FFF_FFFF ? none : "{sign}{n << size}"
   }
 
   // Digits, then a point with others, then an `e` with its own.

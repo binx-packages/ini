@@ -66,3 +66,29 @@ fn test_files_made_to_be_slow() {
     }
   }
 }
+
+type Aged {
+  age: Int
+}
+
+type WithUser {
+  user: Aged
+}
+
+// A number of Git may end in k, m or g: looking for it cut a longer letter in two.
+fn test_numbers_of_git_that_end_in_a_longer_letter() {
+  for odd in ["trente-cinq années passé", "é", "5é", "8漢", "k", "😀"] {
+    let c: WithUser! = ini.decode_with("[user]\n\tage = {odd}\n", ini.options(ini.Git))
+    match c {
+      ok(v) -> panic("{odd} is {v.user.age}")
+      err(e) -> assert(e.message.contains("age"), e.message)
+    }
+  }
+  for size, want in ({"8k": 8192, "2M": 2_097_152, "1g": 1_073_741_824}) {
+    let c: WithUser! = ini.decode_with("[user]\n\tage = {size}\n", ini.options(ini.Git))
+    match c {
+      ok(v) -> assert_eq(v.user.age, want)
+      err(e) -> panic(e.message)
+    }
+  }
+}
